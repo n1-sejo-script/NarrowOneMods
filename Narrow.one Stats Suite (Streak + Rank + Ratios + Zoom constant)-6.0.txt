@@ -3,6 +3,7 @@
 // @namespace    https://narrow.one/
 // @version      6.0
 // @description  Kill streak, Exact Rank (stat + ligne du temps), ratios K/D W/L K/G P/G et taille constante des stats. Icônes/texte noirs en mode clair, blancs en mode sombre.
+// @author       N1|ֆ𝔢𝔧𝔬
 // @run-at       document-start
 // @match        https://narrow.one/*
 // @grant        none
