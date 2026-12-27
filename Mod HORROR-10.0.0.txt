@@ -1,0 +1,640 @@
+// ==UserScript==
+// @name         Mod HORROR
+// @version      10.0.0
+// @description  Black fog and a stalker to survive. F6: lightning. F7: difficulty. F8: start/stop. Page Up / Page Down: vision radius.
+// @author       N1|ֆ𝔢𝔧𝔬
+// @match        https://narrow.one/*
+// @match        https://*.narrow.one/*
+// @exclude      https://classic.narrow.one/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const SATURATION = 0.26;   // 0 = noir et blanc, 1 = couleurs normales
+  const KEY = 'nuitSombre.distance';
+  let distance = 7;
+  try { distance = Number(localStorage.getItem(KEY)) || 7; } catch (e) {}
+
+  // Le brouillard est ajouté directement dans les shaders WebGL du jeu,
+  // donc il fonctionne même si Three.js n'est pas visible depuis la page.
+  const programmes = new Map();   // programme -> emplacements des uniforms
+  let patches = 0;
+
+  // Éclairs : aucun changement des shaders, seulement la luminosité de l'image
+  const OBSCURITE = 0.55;          // luminosité entre deux éclairs (1 = normale)
+  const ECART = [8000, 30000];     // ms entre deux éclairs (min, max)
+  let eclairsActifs = true;
+  try { eclairsActifs = localStorage.getItem('nuitSombre.lightning') !== 'off'; } catch (e) {}
+  let eclat = 0, avantEclat = -1;  // intensité actuelle, 0 à 1
+  let debutEclair = -1e9, coups = [], voile = null;
+  let prochain = performance.now() + 5000;
+  function tirerCoups() {          // différent à chaque éclair
+    const force = () => 0.55 + Math.random() * 0.45;
+    const liste = [[0, 90 + Math.random() * 150, force()]];
+    if (Math.random() < 0.3) {
+      const debut = liste[0][1] + 80 + Math.random() * 220;
+      liste.push([debut, debut + 60 + Math.random() * 120, force() * 0.8]);
+    }
+    return liste;
+  }
+  function orage() {
+    const now = performance.now();
+    if (now >= prochain) {
+      debutEclair = now;
+      coups = tirerCoups();
+      prochain = now + ECART[0] + Math.random() * (ECART[1] - ECART[0]);
+    }
+    const t = now - debutEclair;
+    const coup = coups.find(([debut, fin]) => t >= debut && t < fin);
+    eclat = eclairsActifs && coup ? coup[2] : 0;
+    if (eclat !== avantEclat && document.body) {
+      avantEclat = eclat;
+      if (!voile) {
+        voile = document.createElement('div');
+        voile.style.cssText = 'position:fixed;inset:0;z-index:99990;pointer-events:none;opacity:0;' +
+          'background:linear-gradient(rgba(215,230,255,.9),rgba(170,190,235,.35))';
+        document.body.appendChild(voile);
+      }
+      voile.style.opacity = String(eclat * 0.35);
+      document.documentElement.style.setProperty('--ns-lum', String(OBSCURITE + eclat * 1.3));
+    }
+    requestAnimationFrame(orage);
+  }
+  requestAnimationFrame(orage);
+  let dessinRouge = 0;              // 1 pendant qu'on dessine le bot touché
+  const actifs = new WeakMap();     // contexte -> uniform de teinte du programme en cours
+  const projection = [0, 0];        // inverse de la projection de la caméra
+  const vues = new WeakMap();       // contexte -> viewport
+
+  function patch(src) {
+    const main = /\bvoid\s+main\s*\(\s*(void)?\s*\)/;
+    if (!main.test(src)) return src;
+    // Ne pas toucher aux passes techniques (ombres / profondeur)
+    if (/gl_FragColor\s*=\s*pack(Depth|Distance)ToRGBA/.test(src)) return src;
+
+    let sortie = 'gl_FragColor';
+    if (!src.includes('gl_FragColor')) {
+      const m = src.match(/\bout\s+(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*;/);
+      if (!m) return src;
+      sortie = m[1];
+    }
+
+    const ciel = /skydome/i.test(src);
+    const facteur = ciel ? '0.0'
+      : '1.0 - smoothstep(nsFar * 0.4, nsFar, nsDistance())';
+
+    patches++;
+    return src.replace(main, 'void nsMainJeu()') + `
+uniform highp float nsFar;
+uniform mediump float nsRouge;
+uniform highp vec2 nsInv;
+uniform highp vec4 nsVue;
+highp float nsDistance() {
+  highp vec2 ndc = (gl_FragCoord.xy - nsVue.xy) / max(nsVue.zw, vec2(1.0)) * 2.0 - 1.0;
+  return length(vec3(ndc * nsInv, 1.0)) / gl_FragCoord.w;
+}
+void main() {
+  nsMainJeu();
+  ${sortie}.rgb = mix(${sortie}.rgb, vec3(0.85, 0.03, 0.03), 0.65 * nsRouge);
+  ${sortie}.rgb *= ${facteur};
+}
+`;
+  }
+
+  function hook(proto) {
+    if (!proto) return;
+    const { shaderSource, useProgram, clearColor, viewport, uniformMatrix4fv } = proto;
+
+    proto.viewport = function (x, y, w, h) {
+      vues.set(this, [x, y, w, h]);
+      return viewport.call(this, x, y, w, h);
+    };
+
+    // Repère la matrice de la caméra en perspective
+    proto.uniformMatrix4fv = function (loc, transpose, m, ...reste) {
+      if (m && m.length === 16 && m[11] === -1 && m[15] === 0 && m[0] > 0 && Math.abs(m[0] - m[5]) > 0.001) {
+        projection[0] = 1 / m[0];
+        projection[1] = 1 / m[5];
+      }
+      return uniformMatrix4fv.call(this, loc, transpose, m, ...reste);
+    };
+
+    proto.shaderSource = function (shader, source) {
+      try {
+        if (this.getShaderParameter(shader, this.SHADER_TYPE) === this.FRAGMENT_SHADER) {
+          source = patch(source);
+        }
+      } catch (e) { console.warn('[nuit-sombre]', e); }
+      return shaderSource.call(this, shader, source);
+    };
+
+    // Envoie la distance choisie aux shaders
+    proto.useProgram = function (program) {
+      useProgram.call(this, program);
+      if (!program) { actifs.delete(this); return; }
+      if (!programmes.has(program)) {
+        programmes.set(program, ['nsFar', 'nsInv', 'nsVue', 'nsRouge'].map((n) => this.getUniformLocation(program, n)));
+      }
+      const [far, inv, vue, rouge] = programmes.get(program);
+      actifs.set(this, rouge ? { loc: rouge, valeur: -1, far, portee: -1 } : null);
+      if (far) this.uniform1f(far, distance);
+      if (inv) this.uniform2f(inv, projection[0], projection[1]);
+      if (vue) {
+        const v = vues.get(this) || [0, 0, this.drawingBufferWidth, this.drawingBufferHeight];
+        this.uniform4f(vue, v[0], v[1], v[2], v[3]);
+      }
+    };
+
+    ['drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced'].forEach((nom) => {
+      const dessine = proto[nom];
+      if (!dessine) return;
+      proto[nom] = function (...args) {
+        const u = actifs.get(this);
+        if (u && u.valeur !== dessinRouge) this.uniform1f(u.loc, u.valeur = dessinRouge);
+        if (u && u.far && u.portee !== eclat) this.uniform1f(u.far, distance * (1 + 3 * (u.portee = eclat)));
+        return dessine.apply(this, args);
+      };
+    });
+
+    // Fond noir (on laisse le blanc, utilisé par les ombres, et le transparent)
+    proto.clearColor = function (r, g, b, a) {
+      if (a > 0 && !(r === 1 && g === 1 && b === 1)) r = g = b = 0;
+      return clearColor.call(this, r, g, b, a);
+    };
+  }
+
+  hook(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+  hook(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+
+  // Désaturation + petit message à l'écran
+  let message, minuteur;
+  function afficher(texte) {
+    if (!document.body) return;
+    if (!message) {
+      message = document.createElement('div');
+      message.style.cssText = 'position:fixed;left:50%;top:70px;transform:translateX(-50%);z-index:99999;' +
+        'pointer-events:none;padding:8px 14px;border-radius:8px;background:rgba(0,0,0,.8);color:#fff;font:600 14px system-ui,sans-serif';
+      document.body.appendChild(message);
+    }
+    message.style.whiteSpace = 'pre';
+    message.textContent = texte;
+    message.style.display = 'block';
+    clearTimeout(minuteur);
+    minuteur = setTimeout(() => { message.style.display = 'none'; }, 4000);
+  }
+
+  function demarrer() {
+    const style = document.createElement('style');
+    style.textContent = `canvas { filter: saturate(${SATURATION}) contrast(1.15) brightness(var(--ns-lum, ${OBSCURITE})) !important; }`;
+    document.head.appendChild(style);
+    setTimeout(() => afficher(patches
+      ? `Dark Night on: ${distance} m\nF7: difficulty   F8: start`
+      : 'Dark Night: no shader changed, reload the page'), 5000);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'PageUp' && e.code !== 'PageDown') return;
+    e.preventDefault();
+    distance = Math.min(100, Math.max(3, distance + (e.code === 'PageUp' ? 1 : -1)));
+    try { localStorage.setItem(KEY, distance); } catch (err) {}
+    afficher(`Vision radius: ${distance} m`);
+  }, true);
+
+  /* ---------------- Le Traqueur : survivre le plus longtemps ---------------- */
+  // vitesse : vitesse du bot par rapport à la tienne ; recharge : ms avant une nouvelle flèche ralentissante
+  const DIFFICULTES = {
+    easy: { nom: 'EASY', vitesse: 0.70, recharge: 2000 },
+    hard: { nom: 'HARD', vitesse: 0.85, recharge: 3000 },
+  };
+  let difficulte = 'hard';
+  try { if (localStorage.getItem('nuitSombre.difficulty') === 'easy') difficulte = 'easy'; } catch (e) {}
+  const mode = () => DIFFICULTES[difficulte];
+  const cleRecord = () => difficulte === 'easy' ? 'nuitSombre.record.easy' : 'nuitSombre.record';
+  const RALENTI = 0.45;        // vitesse restante quand il est touché
+  const DUREE_RALENTI = 2000;  // ms (corps)
+  const DUREE_TETE = 4000;     // ms (tête)
+  const AVANCE = 15;           // mètres à parcourir avant qu'il apparaisse
+  const VIES = 3;              // nombre de fois qu'il doit te toucher
+  const REPIT = 2000;          // ms où il reste immobile après t'avoir touché
+  const DUREE_ROUGE = 500;     // ms où il reste rouge après une flèche
+
+  // Récupère l'objet principal du jeu (même méthode que « the coolest mod ever »)
+  let candidat = null;
+  const bindOriginal = Function.prototype.bind;
+  Function.prototype.bind = new Proxy(bindOriginal, {
+    apply(cible, ctx, args) {
+      const o = args[0];
+      try { if (o && typeof o === 'object' && o.input != null) candidat = o; } catch (e) {}
+      return Reflect.apply(cible, ctx, args);
+    },
+  });
+
+  function jeuEnCours() {
+    const g = candidat;
+    const ag = g && g.scene && g.gameManager && g.gameManager.activeGame;
+    if (!ag || !ag.players || !ag.arrowManager) return null;
+    let moi = null;
+    ag.players.forEach((p) => { if (!moi && p && p.hasOwnership) moi = p; });
+    return moi ? { g, ag, moi } : null;
+  }
+
+  let partie = null, hud = null;
+
+  const CONTOUR = 'M88.46 29.518c-20.115-17.868-37.426 7.436-37.426 7.436s-17.608-24.235-37.723-6.367c-19.15 17.013-1.536 36.621 6.817 45.585 8.678 9.313 27.586 18.743 30.166 18.743s22.968-9.634 31.646-18.947c8.353-8.968 25.67-29.439 6.52-46.45z';
+  const INTERIEUR = 'M78.92 38.154c-14.928-13.261-28.075 9.169-28.075 9.169s-12.7-21.638-27.622-8.376c-14.212 12.624-.877 25.725 5.322 32.377 6.44 6.911 21.905 13.981 21.905 13.981s15.041-7.183 21.482-14.094c6.197-6.653 21.201-20.432 6.988-33.057z';
+  const coeur = (plein) => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 101 104" width="42" height="44">' +
+    `<path d="${CONTOUR}" style="fill:var(--default-ui-bg-color,#f3ead7)"/>` +
+    (plein ? `<path d="${INTERIEUR}" style="fill:var(--default-text-color,#c0392b)"/>` : '') + '</svg>';
+
+  function ecrire(texte, vies) {
+    if (!document.body) return;
+    if (!hud) {
+      hud = document.createElement('div');
+      hud.style.cssText = 'position:fixed;left:50%;top:16px;transform:translateX(-50%);z-index:99998;pointer-events:none;' +
+        'color:#fff;font:900 22px system-ui,sans-serif;text-shadow:0 2px 0 #000,0 0 6px #000;white-space:pre;text-align:center';
+      document.body.appendChild(hud);
+    }
+    hud.textContent = texte;
+    if (vies !== undefined) {
+      const rangee = document.createElement('div');
+      for (let i = 0; i < VIES; i++) rangee.innerHTML += coeur(i < vies);
+      hud.appendChild(rangee);
+    }
+  }
+
+  const record = () => { try { return Number(localStorage.getItem(cleRecord())) || 0; } catch (e) { return 0; } };
+
+  // Le son de touche du jeu lui-même, comme dans Target Practice
+  function son(tete) {
+    try {
+      const g = candidat;
+      if (g && g.sfx) g.sfx.playSound('feedback/hitPlayer');
+      if (tete && g && g.sfx) g.sfx.playSound('feedback/headShot');
+    } catch (e) {}
+  }
+
+  function calque(fond) {
+    const d = document.createElement('div');
+    d.style.cssText = 'position:fixed;inset:0;z-index:99997;pointer-events:none;display:flex;flex-direction:column;' +
+      'align-items:center;justify-content:center;color:#fff;font-family:system-ui,sans-serif;text-shadow:0 3px 0 #000,0 0 10px #000;background:' + fond;
+    document.body.appendChild(d);
+    return d;
+  }
+
+  function flashRouge() {
+    const d = calque('radial-gradient(ellipse at center, rgba(200,0,0,.25) 20%, rgba(220,0,0,.85) 100%)');
+    d.style.transition = 'opacity .8s';
+    setTimeout(() => { d.style.opacity = '0'; }, 150);
+    setTimeout(() => d.remove(), 1000);
+  }
+
+  let ecranMort = null;
+  function afficherMort(temps, meilleur, nouveau) {
+    ecrire('');
+    ecranMort = calque('radial-gradient(ellipse at center, rgba(0,0,0,.25) 25%, rgba(120,0,0,.75) 70%, rgba(190,0,0,.97) 100%)');
+    [['DEAD', 110], [`${temps.toFixed(1)} s`, 64], [`Best score (${mode().nom}): ${meilleur.toFixed(1)} s`, 30],
+      [nouveau ? 'NEW RECORD!' : '', 26], ['F8: play again   F7: difficulty', 20]].forEach(([texte, taille]) => {
+      const ligne = document.createElement('div');
+      ligne.textContent = texte;
+      ligne.style.cssText = `font-size:${taille}px;font-weight:900;margin:6px`;
+      ecranMort.appendChild(ligne);
+    });
+  }
+
+  let barre = null;
+  function creerBarre() {
+    const boite = document.createElement('div');
+    boite.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%) scale(2);transform-origin:50% 100%;bottom:24px;width:270px;height:22px;z-index:99996;' +
+      'pointer-events:none;filter:grayscale(1) var(--default-drop-shadow,)';
+    const graine = String(Math.floor(Math.random() * 99999));
+    const couche = (classes, style) => {
+      const d = document.createElement('div');
+      d.className = 'health-ui-bar ' + classes;
+      d.style.cssText = `--wrinkled-paper-seed:${graine};${style || ''}`;
+      return d;
+    };
+    const clip = couche('clip');
+    clip.appendChild(couche('main wrinkledPaper', '--wrinkled-paper-color:#3a8ee6'));
+    boite.appendChild(couche('bg wrinkledPaper'));
+    boite.appendChild(clip);
+    boite.appendChild(couche('border wrinkledPaper', '--wrinkled-paper-border-color:#1d4f86'));
+    document.body.appendChild(boite);
+    barre = { boite, clip };
+  }
+  function enleverBarre() {
+    if (barre) barre.boite.remove();
+    barre = null;
+  }
+
+  function arreter(raison, tue) {
+    if (!partie) return;
+    enleverBarre();
+    if (partie.bot) {
+      const t = (performance.now() - partie.debut) / 1000;
+      const ancien = record();
+      const meilleur = Math.max(t, ancien);
+      try { localStorage.setItem(cleRecord(), meilleur); } catch (e) {}
+      if (tue) afficherMort(t, meilleur, t > ancien);
+      else ecrire(`${raison}\nSurvived: ${t.toFixed(1)} s   Best: ${meilleur.toFixed(1)} s\nF8 to play again`);
+      enlever(partie.bot);
+    } else ecrire(raison);
+    partie = null;
+  }
+
+  function lancer() {
+    if (partie) { arreter('Stopped'); return; }
+    const j = jeuEnCours();
+    if (!j) { ecrire('Join a match, then press F8'); return; }
+    const p = j.moi.pos;
+    if (ecranMort) { ecranMort.remove(); ecranMort = null; }
+    partie = {
+      vies: VIES, repitJusqua: 0, rougeJusqua: 0, tirA: -1e9,
+      ag: j.ag, bot: null, trace: [{ x: p.x, y: p.y, z: p.z }],
+      avant: { x: p.x, y: p.y, z: p.z }, temps: performance.now(),
+      vitesse: 5, ralentiJusqua: 0, fleches: new WeakSet(),
+    };
+    // Les flèches déjà tirées ne comptent pas
+    const anciennes = j.ag.arrowManager.arrows.get(j.moi.id);
+    if (anciennes) anciennes.forEach((f) => partie.fleches.add(f));
+    creerBarre();
+    requestAnimationFrame(boucle);
+  }
+
+  /* ----- apparence : le modèle de joueur du jeu, comme les mannequins de Target Practice ----- */
+  function creerBot(j, pos) {
+    const bot = { x: pos.x, y: pos.y, z: pos.z, angle: 0, jambes: 0, modele: null, boule: [], mort: false };
+    let Modele = null;
+    j.ag.players.forEach((p) => {
+      if (!Modele && p.activeModel && p.activeModel.obj && typeof p.activeModel.applySkeleton === 'function') Modele = p.activeModel.constructor;
+    });
+    const Squelette = j.moi.skeleton && j.moi.skeleton.constructor;
+    const tenues = j.g.skins && j.g.skins.defaultSkinPresets;
+    const secours = () => { if (!bot.mort) creerSilhouette(j.g, bot); };
+    if (!Modele || !Squelette || !tenues || !tenues.length) { secours(); return bot; }
+    try {
+      const tenue = tenues[0];
+      const modele = new Modele({ skinObjectOpts: { teamId: j.moi.teamId === 1 ? 2 : 1, skin: tenue } });
+      const squelette = new Squelette({ gender: tenue.gender || 'male' });
+      Promise.resolve(modele.waitForInit()).then(() => squelette.init()).then(() => {
+        squelette.addPoseLayer('baseRig');
+        squelette.addPoseLayer('bows/mediumBow/running');
+        return squelette.waitForLinkLayerObjects();
+      }).then(() => {
+        if (bot.mort) { modele.destructor(); return; }
+        modele.obj.traverse((o) => { o.frustumCulled = false; });
+        j.g.scene.add(modele.obj);
+        bot.modele = modele;
+        bot.squelette = squelette;
+      }).catch(secours);
+    } catch (e) { secours(); }
+    return bot;
+  }
+
+  // Secours si le modèle n'est pas disponible : une silhouette rouge
+  function creerSilhouette(g, bot) {
+    let mesh = null;
+    g.scene.traverse((o) => {
+      if (!mesh && o.isMesh && !o.isSkinnedMesh && !o.isInstancedMesh && o.geometry && o.geometry.attributes.position) mesh = o;
+    });
+    const mat = g.materials && g.materials.arrowTrailMat;
+    if (!mesh || !mat) return;
+    const pts = [], idx = [];
+    for (let i = 0; i <= 10; i++) for (let k = 0; k <= 12; k++) {
+      const a = Math.PI * i / 10, b = 2 * Math.PI * k / 12;
+      pts.push(Math.sin(a) * Math.cos(b), Math.cos(a), Math.sin(a) * Math.sin(b));
+      if (i < 10 && k < 12) { const p = i * 13 + k; idx.push(p, p + 13, p + 1, p + 13, p + 14, p + 1); }
+    }
+    const geo = new mesh.geometry.constructor();
+    geo.setAttribute('position', new mesh.geometry.attributes.position.constructor(new Float32Array(pts), 3));
+    geo.setIndex(idx);
+    const rouge = new mat.constructor({
+      vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: 'void main(){ gl_FragColor = vec4(0.7, 0.05, 0.05, 1.0); }',
+    });
+    [[0.7, 0.45], [1.55, 0.28]].forEach(([haut, r]) => {
+      const m = new mesh.constructor(geo, rouge);
+      m.scale.set(r, r === 0.45 ? 0.7 : r, r);
+      m.frustumCulled = false;
+      m.userData.haut = haut;
+      g.scene.add(m);
+      bot.boule.push(m);
+    });
+  }
+
+  function enlever(bot) {
+    bot.mort = true;
+    bot.boule.forEach((m) => m.parent && m.parent.remove(m));
+    if (bot.modele) {
+      try {
+        if (bot.modele.obj.parent) bot.modele.obj.parent.remove(bot.modele.obj);
+        bot.modele.destructor();
+      } catch (e) {}
+    }
+  }
+
+  // Active la teinte rouge uniquement pendant le dessin des pièces du bot
+  function preparerTeinte(objet) {
+    objet.traverse((o) => {
+      if (!o.isMesh || o.nsTeinte) return;
+      o.nsTeinte = true;
+      const avant = o.onBeforeRender, apres = o.onAfterRender;
+      o.onBeforeRender = function (...a) {
+        if (avant) avant.apply(this, a);
+        dessinRouge = partie && performance.now() < partie.rougeJusqua ? 1 : 0;
+      };
+      o.onAfterRender = function (...a) {
+        dessinRouge = 0;
+        if (apres) apres.apply(this, a);
+      };
+    });
+  }
+
+  function dessiner(bot, dt, vitesse) {
+    bot.boule.forEach(preparerTeinte);
+    if (bot.modele) preparerTeinte(bot.modele.obj);
+    bot.boule.forEach((m) => { m.position.set(bot.x, bot.y + m.userData.haut, bot.z); m.updateMatrix(); m.updateMatrixWorld(true); });
+    if (!bot.modele) return;
+    const obj = bot.modele.obj, sk = bot.squelette;
+    obj.position.set(bot.x, bot.y, bot.z);
+    obj.rotation.y = bot.angle;
+    obj.updateWorldMatrix(false, true);
+    bot.jambes += vitesse * dt * 2.2;
+    sk.applyLayers();
+    sk.setLookRotY(0, {});
+    [[sk.legObjectsL, bot.jambes], [sk.legObjectsR, bot.jambes + Math.PI]].forEach(([o, i]) => {
+      if (!o) return;
+      o.upper.rotation.x = 0.5 * Math.cos(i);
+      o.lower.rotation.x = 0.3 * (1 + Math.cos(i));
+      o.foot.rotation.x = 0.5 * Math.cos(i);
+    });
+    sk.updateMatrices();
+    bot.modele.applySkeleton(sk);
+  }
+
+  /* ----- flèches : une touche le ralentit ----- */
+  // Renvoie 'head', 'body' ou null (tête : mêmes dimensions que celles du jeu)
+  function touche(a, b) {
+    const bot = partie && partie.bot;
+    if (!bot) return null;
+    let resultat = null;
+    for (let i = 0; i <= 40; i++) {
+      const t = i / 40;
+      const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t, z = a.z + (b.z - a.z) * t;
+      if (Math.hypot(x - bot.x, y - bot.y - 1.7, z - bot.z) < 0.35) return 'head';
+      const hauteur = Math.min(1.1, Math.max(0.3, y - bot.y));
+      if (Math.hypot(x - bot.x, y - bot.y - hauteur, z - bot.z) < 0.55) resultat = 'body';
+    }
+    return resultat;
+  }
+
+  function suivreFleches(j) {
+    const fleches = j.ag.arrowManager.arrows.get(j.moi.id);
+    if (!fleches) return;
+    const moiPartie = partie;
+    fleches.forEach((f) => {
+      if (moiPartie.fleches.has(f) || !f.onTravelCbs) return;
+      moiPartie.fleches.add(f);
+      const maintenant = performance.now();
+      const chargee = maintenant - moiPartie.tirA >= mode().recharge;
+      moiPartie.tirA = maintenant;
+      let avant = null, comptee = false;
+      f.onTravelCbs.add((p) => {
+        const de = avant || f.startPos || p;
+        avant = { x: p.x, y: p.y, z: p.z };
+        if (comptee || partie !== moiPartie) return;
+        const zone = touche(de, avant);
+        if (!zone) return;
+        comptee = true;
+        if (chargee) {
+          partie.tete = zone === 'head';
+          partie.ralentiJusqua = performance.now() + (partie.tete ? DUREE_TETE : DUREE_RALENTI);
+        }
+        partie.rougeJusqua = performance.now() + DUREE_ROUGE;
+        son(zone === 'head');
+      });
+    });
+  }
+
+  /* ----- poursuite : il suit tes traces, donc il passe par où tu es passé ----- */
+  function voieLibre(ag, V, a, b) {
+    if (!ag.physics || Math.abs(a.y - b.y) > 0.6) return false;
+    const solide = (h) => !!h.collider && !(h.collider.excludeTeamId >= 0);
+    const cast = (de, vers) => ag.physics.rayCastMapColliders(ag.physics.getRayCastCache(de, vers), solide);
+    if (cast(new V(a.x, a.y + 0.8, a.z), new V(b.x, b.y + 0.8, b.z))) return false;
+    // Vérifie qu'il y a du sol tout le long (pas de trou ni de rivière)
+    const n = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z));
+    for (let i = 1; i < n; i++) {
+      const x = a.x + (b.x - a.x) * i / n, z = a.z + (b.z - a.z) * i / n;
+      const sol = cast(new V(x, a.y + 1, z), new V(x, a.y - 1, z));
+      if (!sol || sol.collider.isDeathTrigger) return false;
+    }
+    return true;
+  }
+
+  function avancer(j, bot, pas) {
+    const trace = partie.trace, moi = j.moi.pos, V = moi.constructor;
+    try {
+      if (voieLibre(j.ag, V, bot, moi)) trace.length = 0;
+      else if (trace.length > 1 && voieLibre(j.ag, V, bot, trace[1])) trace.shift();
+    } catch (e) {}
+    while (pas > 0) {
+      const but = trace[0] || moi;
+      const dx = but.x - bot.x, dy = but.y - bot.y, dz = but.z - bot.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > 0.01) bot.angle = Math.atan2(dx, dz);
+      const k = d > pas ? pas / d : 1;
+      bot.x += dx * k; bot.y += dy * k; bot.z += dz * k;
+      pas -= d * k;
+      if (k < 1 || !trace.length) break;
+      trace.shift();
+    }
+  }
+
+  function boucle() {
+    if (!partie) return;
+    const j = jeuEnCours();
+    if (!j || j.ag !== partie.ag) { arreter('Match over'); return; }
+    if (j.moi.dead) { arreter('You died'); return; }
+    const now = performance.now(), p = j.moi.pos;
+    const dt = Math.min(0.1, (now - partie.temps) / 1000);
+    const saut = Math.hypot(p.x - partie.avant.x, p.z - partie.avant.z);
+    if (saut > 8) { arreter('You were teleported'); return; }
+    // Mesure ta vitesse de course pour régler celle du bot
+    if (dt > 0) {
+      const v = saut / dt;
+      if (v > partie.vitesse && v < 12) partie.vitesse += (v - partie.vitesse) * Math.min(1, dt * 2);
+    }
+    partie.temps = now;
+    partie.avant = { x: p.x, y: p.y, z: p.z };
+    const dernier = partie.trace[partie.trace.length - 1] || partie.bot || p;
+    if (Math.hypot(p.x - dernier.x, p.y - dernier.y, p.z - dernier.z) > 0.5) partie.trace.push({ x: p.x, y: p.y, z: p.z });
+
+    try {
+      suivreFleches(j);
+      if (barre) barre.clip.style.width = Math.min(1, (now - partie.tirA) / mode().recharge) * 100 + '%';
+      let bot = partie.bot;
+      if (!bot) {
+        const depart = partie.trace[0];
+        const reste = AVANCE - Math.hypot(p.x - depart.x, p.z - depart.z);
+        if (reste > 0) ecrire(`${mode().nom} - Run! ${Math.ceil(reste)} m to go`);
+        else {
+          bot = partie.bot = creerBot(j, depart);
+          partie.debut = now;
+        }
+      }
+      if (bot) {
+        const ralenti = now < partie.ralentiJusqua;
+        const repit = now < partie.repitJusqua;
+        const vitesse = repit ? 0 : partie.vitesse * mode().vitesse * (ralenti ? RALENTI : 1);
+        avancer(j, bot, vitesse * dt);
+        dessiner(bot, dt, vitesse);
+        ecrire(`${((now - partie.debut) / 1000).toFixed(1)} s${ralenti ? '  SLOWED' + (partie.tete ? ' (HEADSHOT)' : '') : ''}`, partie.vies);
+        if (!repit && Math.hypot(p.x - bot.x, p.z - bot.z) < 0.9 && Math.abs(p.y - bot.y) < 1.8) {
+          partie.vies--;
+          if (partie.vies <= 0) { arreter('DEAD', true); return; }
+          partie.repitJusqua = now + REPIT;
+          flashRouge();
+        }
+      }
+    } catch (e) {
+      console.error('[nuit-sombre]', e);
+      arreter('Error: ' + e.message);
+      return;
+    }
+    requestAnimationFrame(boucle);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'F6' || e.repeat) return;
+    e.preventDefault();
+    eclairsActifs = !eclairsActifs;
+    try { localStorage.setItem('nuitSombre.lightning', eclairsActifs ? 'on' : 'off'); } catch (err) {}
+    if (eclairsActifs) prochain = performance.now();
+    afficher(`Lightning: ${eclairsActifs ? 'ON' : 'OFF'}`);
+  }, true);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'F7' || e.repeat) return;
+    e.preventDefault();
+    if (partie) return;            // pas de changement pendant une partie
+    difficulte = difficulte === 'easy' ? 'hard' : 'easy';
+    try { localStorage.setItem('nuitSombre.difficulty', difficulte); } catch (err) {}
+    if (ecranMort) { ecranMort.remove(); ecranMort = null; }
+    ecrire(`Difficulty: ${mode().nom}\nF8 to start`);
+  }, true);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'F8' || e.repeat) return;
+    e.preventDefault();
+    lancer();
+  }, true);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', demarrer, { once: true });
+  } else {
+    demarrer();
+  }
+})();
