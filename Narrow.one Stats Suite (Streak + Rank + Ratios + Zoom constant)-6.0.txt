@@ -1,0 +1,510 @@
+// ==UserScript==
+// @name         Narrow.one Stats Suite (Streak + Rank + Ratios + Zoom constant)
+// @namespace    https://narrow.one/
+// @version      6.0
+// @description  Kill streak, Exact Rank (stat + ligne du temps), ratios K/D W/L K/G P/G et taille constante des stats. Icônes/texte noirs en mode clair, blancs en mode sombre.
+// @run-at       document-start
+// @match        https://narrow.one/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // ==========================================================
+    // RÉGLAGES
+    // ==========================================================
+    const ZOOM_TARGETS = ['.profile-stats'];   // éléments gardés à taille constante
+    const SCALE = 1.5;                          // 1.5 = 50 % plus grand que la taille de référence
+
+    // ==========================================================
+    // MODULE 1 : KILL STREAK TRACKER
+    // ==========================================================
+    let currentStreak = parseInt(localStorage.getItem('currentStreak')) || 0;
+    const SECRET = "NARROW_ONE_SECURE_KEY";
+    const getHash = (val) => btoa(val + SECRET);
+    const getBest = () => parseInt(localStorage.getItem('bestStreak')) || 0;
+
+    function saveRecord(newBest) {
+        localStorage.setItem('bestStreak', newBest);
+        localStorage.setItem('bestStreakHash', getHash(newBest));
+    }
+    function addStreak() {
+        currentStreak++;
+        localStorage.setItem('currentStreak', currentStreak);
+        if (currentStreak > getBest()) saveRecord(currentStreak);
+        updateStreakUI();
+    }
+    function resetStreak() {
+        if (currentStreak > getBest()) saveRecord(currentStreak);
+        currentStreak = 0;
+        localStorage.setItem('currentStreak', currentStreak);
+        updateStreakUI();
+    }
+    function updateStreakUI() {
+        const v = document.getElementById('streak-val');
+        if (v) v.textContent = currentStreak;
+        const b = document.getElementById('best-streak-val');
+        if (b) b.textContent = getBest();
+    }
+
+    const notificationIconsObserver = new MutationObserver((mutationsList) => {
+        for (const mutation of mutationsList) {
+            if (mutation.type !== "childList") continue;
+            const added = mutation.addedNodes[0];
+            if (!added || !added.style) continue;
+            const img = added.style.backgroundImage;
+            if (!img) continue;
+            if (img.includes("kill.svg") && !img.includes("killed.svg")) addStreak();
+            else if (img.includes("killed.svg")) resetStreak();
+        }
+    });
+    const isNotificationUi = (el) => el && el.classList && el.classList.contains("notificationIconsUiContainer");
+    const gameWrapperObserver = new MutationObserver((mutationsList) => {
+        for (const mutation of mutationsList) {
+            if (mutation.type !== "childList") continue;
+            const added = mutation.addedNodes[0];
+            const removed = mutation.removedNodes[0];
+            if (isNotificationUi(added)) notificationIconsObserver.observe(added, { childList: true });
+            if (isNotificationUi(removed)) notificationIconsObserver.disconnect();
+        }
+    });
+    function initGameWrapperObserver() {
+        const wrapper = document.getElementById("gameWrapper");
+        if (wrapper) gameWrapperObserver.observe(wrapper, { childList: true });
+        else setTimeout(initGameWrapperObserver, 200);
+    }
+
+    // ==========================================================
+    // THÈME CLAIR / SOMBRE
+    //   Clair  -> icônes et texte NOIRS
+    //   Sombre -> icônes et texte BLANCS
+    //   Détection : couleur du texte des stats natives du jeu (texte clair = mode sombre).
+    //   Alt+T inverse la détection si jamais elle est à l'envers.
+    // ==========================================================
+    const NS_OWN = ':not(.ns-own)';
+
+    function getNativeCells(container) {
+        return [...container.querySelectorAll('.profile-stat' + NS_OWN)];
+    }
+
+    function applyTheme(container) {
+        const cells = getNativeCells(container);
+        let dark;
+        const probe = cells[0] && (cells[0].children[1] || cells[0]);
+        if (probe) {
+            const m = getComputedStyle(probe).color.match(/[\d.]+/g);
+            if (m && m.length >= 3) dark = ((0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2]) / 255) > 0.5;
+        }
+        if (dark === undefined) dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (localStorage.getItem('nsThemeFlip') === '1') dark = !dark;
+        const v = dark ? 'dark' : 'light';
+        if (container.getAttribute('data-ns-theme') !== v) container.setAttribute('data-ns-theme', v);
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if (!e.altKey) return;
+        const k = e.key.toLowerCase();
+        if (k === 't') {
+            localStorage.setItem('nsThemeFlip', localStorage.getItem('nsThemeFlip') === '1' ? '0' : '1');
+            const c = document.querySelector('.profile-stats');
+            if (c) applyTheme(c);
+        } else if (k === 'z') {
+            // Recalibre la taille de référence sur le zoom actuel
+            baseDpr = window.devicePixelRatio || 1;
+            localStorage.setItem(ZOOM_KEY, baseDpr);
+            applyZoom();
+        }
+    });
+
+    function injectStyle() {
+        if (document.getElementById('ns-suite-style')) return;
+        const s = document.createElement('style');
+        s.id = 'ns-suite-style';
+        s.textContent = `
+            .profile-stats { --ns-fg:#fff; --ns-dim:#555; --ns-label:#aaa; --ns-nodebg:#333; }
+            .profile-stats[data-ns-theme="light"] { --ns-fg:#000; --ns-dim:#bbb; --ns-label:#555; --ns-nodebg:#ddd; }
+
+            .ns-own { color: var(--ns-fg); }
+            .ns-own .ns-icon { filter: brightness(0) invert(1); }
+            .profile-stats[data-ns-theme="light"] .ns-own .ns-icon { filter: brightness(0); }
+
+            .rank-tl-stat { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: stretch; padding: 14px 18px; box-sizing: border-box; }
+            .rank-tl-stat .rank-text { text-align: center; font-size: 14px; }
+            .rank-tl-stat .rank-sub { text-align: center; font-size: 11px; color: var(--ns-label); margin-top: 2px; }
+            .rank-tl-stat .rt-viewport { position: relative; width: 100%; height: 65px; overflow: hidden; margin-top: 10px; cursor: crosshair; }
+            .rank-tl-stat .rt-bg { position: absolute; top: 30px; left: ${PADDING_LEFT}px; height: 2px; background: var(--ns-dim); width: 15000px; }
+            .rank-tl-stat .rt-active { position: absolute; top: 30px; left: ${PADDING_LEFT}px; height: 2px; background: var(--ns-fg); width: 0; transition: width .3s; }
+            .rank-tl-stat .rt-nodes { position: absolute; top: 0; left: ${PADDING_LEFT}px; height: 65px; width: 15000px; }
+            .rank-tl-stat .node { position: absolute; top: 26px; width: 6px; height: 6px; background: var(--ns-dim); border-radius: 50%; transition: background .3s, box-shadow .3s; z-index: 2; display: flex; align-items: center; justify-content: center; }
+            .rank-tl-stat .node.past { background: var(--ns-fg); box-shadow: 0 0 4px var(--ns-fg); }
+            .rank-tl-stat .node.grade-big { width: 30px; height: 30px; top: 16px; background: var(--ns-nodebg); border: 2px solid var(--ns-dim); z-index: 3; box-sizing: border-box; }
+            .rank-tl-stat .node.grade-med { width: 18px; height: 18px; top: 22px; background: var(--ns-nodebg); border: 2px solid var(--ns-dim); z-index: 3; box-sizing: border-box; }
+            .rank-tl-stat .node.past.grade-big, .rank-tl-stat .node.past.grade-med { background: var(--ns-nodebg); border-color: var(--ns-fg); box-shadow: 0 0 6px var(--ns-fg); }
+            .rank-tl-stat .node-icon { width: 60%; height: 60%; display: flex; align-items: center; justify-content: center; opacity: .3; transition: opacity .3s; }
+            .rank-tl-stat .node-icon svg { width: 100%; height: 100%; fill: var(--ns-fg); }
+            .rank-tl-stat .node.past .node-icon { opacity: 1; }
+            .rank-tl-stat .grade-label { position: absolute; top: 0; font-size: 10px; color: var(--ns-label); text-align: center; width: 60px; }
+            .rank-tl-stat input[type=range] { width: 100%; margin-top: 8px; cursor: pointer; accent-color: var(--ns-fg); }
+            .rank-tl-stat .elo-tooltip { position: absolute; top: 10px; color: #00FF00; font-size: 12px; font-weight: bold; z-index: 1000; background: rgba(0,0,0,.75); padding: 2px 5px; border-radius: 4px; pointer-events: none; white-space: nowrap; }
+        `;
+        (document.head || document.documentElement).appendChild(s);
+    }
+
+    // ==========================================================
+    // MODULE 2 : STAT "STREAK"
+    // ==========================================================
+    const STREAK_ICON_URL = "https://www.svgrepo.com/show/308893/sword-conflict-war-violence.svg";
+
+    function createStreakStat(container) {
+        if (container.querySelector('.streak-stat')) return;
+        const w = document.createElement('div');
+        w.className = 'wrinkledPaper profile-stat streak-stat ns-own';
+        w.style.setProperty('--wrinkled-paper-seed', Math.floor(Math.random() * 99999));
+        w.style.display = 'flex';
+        w.style.flexDirection = 'column';
+        w.style.alignItems = 'center';
+        w.style.justifyContent = 'center';
+
+        const topRow = document.createElement('div');
+        topRow.style.cssText = 'display:flex;align-items:center;margin-bottom:6px;';
+
+        const icon = document.createElement('div');
+        icon.className = 'profile-stat-icon ns-icon';
+        icon.style.background = `url("${STREAK_ICON_URL}") no-repeat center center`;
+        icon.style.backgroundSize = 'contain';
+        icon.style.width = '24px';
+        icon.style.height = '24px';
+        icon.style.display = 'inline-block';
+        icon.style.verticalAlign = 'middle';
+        icon.style.marginRight = '8px';
+        topRow.appendChild(icon);
+
+        const label = document.createElement('div');
+        label.style.textAlign = 'left';
+        label.innerHTML = `Streak: <span id="streak-val">${currentStreak}</span><br>Record: <span id="best-streak-val">${getBest()}</span>`;
+        topRow.appendChild(label);
+        w.appendChild(topRow);
+
+        const exportBtn = document.createElement('button');
+        exportBtn.id = 'best-streak-btn';
+        exportBtn.textContent = 'Export';
+        exportBtn.style.fontSize = '11px';
+        exportBtn.style.padding = '2px 6px';
+        exportBtn.style.cursor = 'pointer';
+        exportBtn.onclick = () => {
+            const data = `Streak Record: ${localStorage.getItem('bestStreak')} | Signature: ${localStorage.getItem('bestStreakHash')}`;
+            const blob = new Blob([data], { type: 'text/plain' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'my_streak_record.txt';
+            a.click();
+        };
+        w.appendChild(exportBtn);
+        container.appendChild(w);
+    }
+
+    // ==========================================================
+    // DONNÉES COMMUNES : GRADES ET ICÔNES
+    // ==========================================================
+    const SPACING = 72;
+    const PADDING_LEFT = 50;
+    const GRADES = ["Recruit", "Soldier", "Veteran", "Commander", "Legend", "Barbarian"];
+    const ICON_DATA = [
+        { vb: "0 0 24 24",   d: "M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3zm0 2.18l6 2.25v4.57c0 4.54-3.2 8.86-6 9.98-2.8-1.12-6-5.44-6-9.98V6.43l6-2.25z" },
+        { vb: "-2 -2 28 28", d: "M6.92 5.5l9.58 9.58-1.41 1.41L5.5 6.92 6.92 5.5zM3 20.5L14.5 9l1.41 1.41L4.41 21.91 3 20.5zM18 2l4 4-2 2-4-4 2-2z" },
+        { vb: "0 0 24 24",   d: "M13 2L3 14h9l-1 8 10-12h-9l1-8z" },
+        { vb: "0 0 24 24",   d: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm0 10c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4z" },
+        { vb: "0 0 24 24",   d: "M17.66 11.2c-.23-.3-.51-.56-.76-.82-.65-.68-1.42-1.42-1.42-2.3 0-1.04.53-2.03 1.1-2.95.36-.58.73-1.19.92-1.84.11-.37-.02-.78-.34-1.01-.32-.23-.76-.25-1.1-.05C14.15 3.01 13 4.41 12 5.82c-.88 1.24-1.68 2.56-2.12 4.01-.02.07-.05.15-.08.22-1.03-.68-2.3-1.05-3.56-.72-1.35.35-2.45 1.39-2.9 2.72-.88 2.59.39 5.48 2.87 6.64 1.16.54 2.5.65 3.73.32 1.23-.33 2.3-1.06 3.04-2.05 1.05-1.41 1.6-3.2 1.68-4.93.02-.38.07-.75.18-1.12z" },
+        { vb: "0 0 24 24",   d: "M5 16L3 5l5.5 5L12 4l3.5 6L21 5l-2 11H5zm14 3c0 .55-.45 1-1 1H6c-.55 0-1-.45-1-1v-1h14v1z" }
+    ];
+    const GRADE_SVG = ICON_DATA.map(g => `<svg viewBox="${g.vb}"><path d="${g.d}"/></svg>`);
+
+    // Icône blanche en data-URI ; la couleur finale (noir/blanc) est gérée par le filtre CSS .ns-icon
+    function svgUrl(vb, d) {
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}" fill="white"><path d="${d}"/></svg>`;
+        return `url("data:image/svg+xml;utf8,${encodeURIComponent(svg)}") no-repeat center center / contain`;
+    }
+    const gradeIconCss = (idx) => svgUrl(ICON_DATA[idx].vb, ICON_DATA[idx].d);
+
+    // ==========================================================
+    // MODULE 3A : STAT RANG COMPACTE
+    // ==========================================================
+    function createRankMiniStat(container) {
+        if (container.querySelector('.rank-mini-stat')) return;
+        const w = document.createElement('div');
+        w.className = 'wrinkledPaper profile-stat rank-mini-stat ns-own';
+        w.style.setProperty('--wrinkled-paper-seed', Math.floor(Math.random() * 99999));
+
+        const icon = document.createElement('div');
+        icon.className = 'profile-stat-icon ns-icon';
+        icon.id = 'rank-mini-icon';
+        icon.style.background = gradeIconCss(0);
+        w.appendChild(icon);
+
+        const label = document.createElement('div');
+        label.id = 'rank-mini-label';
+        label.textContent = 'Exact Rank';
+        w.appendChild(label);
+
+        const value = document.createElement('div');
+        value.id = 'rank-mini-value';
+        value.textContent = '-';
+        w.appendChild(value);
+
+        container.appendChild(w);
+    }
+
+    // ==========================================================
+    // MODULE 3B : LIGNE DU TEMPS
+    // ==========================================================
+    let lastLevel = -1;
+    let firstPlaced = false;
+
+    function applyScroll(block, value) {
+        const val = -(value / 1200) * SPACING + 'px';
+        ['rt-bg', 'rt-active', 'rt-nodes'].forEach(c => {
+            const el = block.querySelector('.' + c);
+            if (el) el.style.transform = `translateX(${val})`;
+        });
+    }
+
+    function createTimelineStat(container) {
+        if (container.querySelector('.rank-tl-stat')) return;
+        lastLevel = -1;
+        firstPlaced = false;
+
+        const block = document.createElement('div');
+        block.className = 'wrinkledPaper profile-stat rank-tl-stat ns-own';
+        block.style.setProperty('--wrinkled-paper-seed', Math.floor(Math.random() * 99999));
+
+        let nodes = '';
+        for (let i = 0; i < 200; i++) {
+            const leftPos = i * SPACING;
+            const isGrade = i % 10 === 0;
+            const sizeClass = isGrade ? (i < 60 ? 'grade-big' : 'grade-med') : '';
+            const offset = isGrade ? (i < 60 ? 15 : 9) : 3;
+            const icon = isGrade ? `<div class="node-icon">${GRADE_SVG[i / 10]}</div>` : '';
+            nodes += `<div class="node ${sizeClass}" data-i="${i}" style="left:${leftPos - offset}px;">${icon}</div>`;
+            if (isGrade) nodes += `<div class="grade-label" style="left:${leftPos - 30}px;">${GRADES[i / 10]}</div>`;
+        }
+
+        block.innerHTML = `
+            <div class="rank-text">Exact Rank...</div>
+            <div class="rank-sub"></div>
+            <div class="rt-viewport">
+                <div class="rt-bg"></div>
+                <div class="rt-active"></div>
+                <div class="rt-nodes">${nodes}</div>
+            </div>
+            <input type="range" class="rt-slider" min="0" max="240000" value="0">
+        `;
+
+        const vp = block.querySelector('.rt-viewport');
+        const slider = block.querySelector('.rt-slider');
+
+        slider.addEventListener('input', () => applyScroll(block, slider.value));
+
+        vp.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            slider.value = Math.max(0, Math.min(240000, Number(slider.value) + e.deltaY * 15));
+            applyScroll(block, slider.value);
+        }, { passive: false });
+
+        vp.addEventListener('click', (e) => {
+            const nodesEl = block.querySelector('.rt-nodes');
+            const m = new WebKitCSSMatrix(getComputedStyle(nodesEl).transform);
+            const scrollOffset = Math.abs(m.m41);
+            const rect = vp.getBoundingClientRect();
+            const clickX = e.clientX - rect.left;
+            const estimatedElo = ((clickX - PADDING_LEFT + scrollOffset) / SPACING) * 1200;
+
+            const tip = vp.querySelector('.elo-tooltip') || document.createElement('div');
+            tip.className = 'elo-tooltip';
+            tip.textContent = 'Elo: ' + Math.round(estimatedElo);
+            tip.style.left = Math.max(0, clickX - 20) + 'px';
+            if (!tip.parentNode) vp.appendChild(tip);
+            clearTimeout(window.eloTimer);
+            window.eloTimer = setTimeout(() => tip.remove(), 2000);
+        });
+
+        container.appendChild(block);
+    }
+
+    // ==========================================================
+    // MODULE 4 : RATIOS (K/D, W/L, K/G, P/G)
+    // ==========================================================
+    const RATIO_ICONS = {
+        kd: { vb: "0 0 24 24", d: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm0-14c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6-2.69-6-6-6zm0 10c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4z" },
+        wl: { vb: "0 0 24 24", d: "M19 5h-2V3H7v2H5c-1.1 0-2 .9-2 2v1c0 2.55 1.92 4.63 4.39 4.94.63 1.5 1.98 2.63 3.61 2.96V19H7v2h10v-2h-4v-3.1c1.63-.33 2.98-1.46 3.61-2.96C19.08 12.63 21 10.55 21 8V7c0-1.1-.9-2-2-2zM5 8V7h2v3.82C5.84 10.4 5 9.3 5 8zm14 0c0 1.3-.84 2.4-2 2.82V7h2v1z" },
+        kg: { vb: "0 0 24 24", d: "M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z" },
+        pg: { vb: "0 0 24 24", d: "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" }
+    };
+    const RATIO_BLOCKS = [
+        { key: 'kd', label: 'K/D' },
+        { key: 'wl', label: 'W/L' },
+        { key: 'kg', label: 'K/G' },
+        { key: 'pg', label: 'P/G' }
+    ];
+
+    function createRatioStats(container) {
+        for (const b of RATIO_BLOCKS) {
+            if (container.querySelector('.ratio-stat-' + b.key)) continue;
+            const w = document.createElement('div');
+            w.className = 'wrinkledPaper profile-stat ratio-stat ratio-stat-' + b.key + ' ns-own';
+            w.style.setProperty('--wrinkled-paper-seed', Math.floor(Math.random() * 99999));
+
+            const icon = document.createElement('div');
+            icon.className = 'profile-stat-icon ns-icon';
+            icon.style.background = svgUrl(RATIO_ICONS[b.key].vb, RATIO_ICONS[b.key].d);
+            w.appendChild(icon);
+
+            const label = document.createElement('div');
+            label.textContent = b.label;
+            w.appendChild(label);
+
+            const value = document.createElement('div');
+            value.className = 'ratio-value';
+            value.textContent = '-';
+            w.appendChild(value);
+
+            container.appendChild(w);
+        }
+    }
+
+    // Lit une stat native par son libellé (avec repli sur la position)
+    function readStats(cells) {
+        if (cells.length < 6) return null;
+        const num = (cell) => {
+            const v = cell.lastElementChild ? cell.lastElementChild.textContent : cell.innerText;
+            return parseInt(String(v).replace(/[^0-9]/g, '')) || 0;
+        };
+        const text = (cell) => (cell.children[1] ? cell.children[1].textContent : cell.innerText).toLowerCase();
+        const find = (re, fallbackIdx, exclude) => {
+            const hit = cells.find(c => re.test(text(c)) && !(exclude && exclude.test(text(c))));
+            return num(hit || cells[fallbackIdx]);
+        };
+        return {
+            games:  find(/game|played|match/, 0, /win|won|lost|loss/),
+            wins:   find(/win|won/, 1),
+            flags:  num(cells[2]),
+            kills:  find(/kill/, 4, /killed|streak/),
+            deaths: find(/death|died|killed/, 5),
+            points: find(/point|score/, 3)
+        };
+    }
+
+    const fmt = (a, b) => b > 0 ? (a / b).toFixed(2) : (a > 0 ? '∞' : '0.00');
+
+    // ==========================================================
+    // MISE À JOUR (rang + ratios)
+    // ==========================================================
+    function updateStats(container) {
+        const s = readStats(getNativeCells(container));
+        if (!s) return;
+
+        // ----- Ratios -----
+        const losses = Math.max(0, s.games - s.wins);
+        const ratios = {
+            kd: fmt(s.kills, s.deaths),
+            wl: fmt(s.wins, losses),
+            kg: fmt(s.kills, s.games),
+            pg: fmt(s.points, s.games)
+        };
+        for (const k in ratios) {
+            const el = container.querySelector(`.ratio-stat-${k} .ratio-value`);
+            if (el) el.textContent = ratios[k];
+        }
+
+        // ----- Rang -----
+        if (s.games === 0) return;
+        const g = s.games;
+        const baseElo = (((s.kills * 40) + (s.flags * 100) - (s.deaths * 40)) / g) * (1 + ((s.wins / g) / 2)) * (1 + (s.kills * 0.0000065)) * 100;
+
+        // Lien avec la streak : bonus = 1 + record / 200
+        const record = getBest();
+        const bonus = 1 + (record / 200);
+        const elo = baseElo * bonus;
+        const level = Math.floor(elo / 1200);
+        const gradeIdx = Math.min(5, Math.floor(level / 10));
+
+        const mIcon = document.getElementById('rank-mini-icon');
+        const mLabel = document.getElementById('rank-mini-label');
+        const mValue = document.getElementById('rank-mini-value');
+        if (mIcon) mIcon.style.background = gradeIconCss(gradeIdx);
+        if (mLabel) mLabel.textContent = `${GRADES[gradeIdx]} · Niv. ${level}`;
+        if (mValue) mValue.textContent = `${Math.round(elo)} (×${bonus.toFixed(2)})`;
+
+        const block = container.querySelector('.rank-tl-stat');
+        if (!block) return;
+        block.querySelector('.rank-text').innerHTML = `Elo: <b>${Math.round(elo)}</b> | Grade: <b>${GRADES[gradeIdx]}</b> (Level ${level})`;
+        block.querySelector('.rank-sub').textContent = `Base ${Math.round(baseElo)} × ${bonus.toFixed(3)} (record streak ${record})`;
+
+        // Barre de progression continue (suit l'Elo exact entre deux niveaux)
+        block.querySelector('.rt-active').style.width = ((elo / 1200) * SPACING) + 'px';
+
+        if (level !== lastLevel) {
+            lastLevel = level;
+            block.querySelectorAll('.node').forEach(n => n.classList.toggle('past', Number(n.dataset.i) <= level));
+        }
+
+        if (!firstPlaced) {
+            firstPlaced = true;
+            const slider = block.querySelector('.rt-slider');
+            slider.value = Math.max(0, elo - 2400);
+            applyScroll(block, slider.value);
+        }
+    }
+
+    // ==========================================================
+    // MODULE 5 : TAILLE CONSTANTE (indépendante du zoom du navigateur)
+    // ==========================================================
+    const ZOOM_KEY = 'statsBaseDpr';
+    let baseDpr = parseFloat(localStorage.getItem(ZOOM_KEY)) || window.devicePixelRatio || 1;
+    if (!localStorage.getItem(ZOOM_KEY)) localStorage.setItem(ZOOM_KEY, baseDpr);
+
+    function applyZoom() {
+        const factor = SCALE * baseDpr / (window.devicePixelRatio || 1);
+        for (const sel of ZOOM_TARGETS) {
+            document.querySelectorAll(sel).forEach(el => {
+                const v = Math.abs(factor - 1) < 0.01 ? '' : String(factor);
+                if (el.style.zoom !== v) el.style.zoom = v;
+            });
+        }
+    }
+    window.addEventListener('resize', applyZoom);
+
+    // ==========================================================
+    // DÉMARRAGE
+    // ==========================================================
+    function tick() {
+        const container = document.querySelector('.profile-stats');
+        if (!container) return;
+        injectStyle();
+        createStreakStat(container);
+        createRankMiniStat(container);
+        createRatioStats(container);
+        createTimelineStat(container);   // en dernier : prend toute la largeur
+        applyTheme(container);
+        updateStreakUI();
+        updateStats(container);
+        applyZoom();
+    }
+
+    function start() {
+        initGameWrapperObserver();
+        tick();
+        setInterval(tick, 1000);
+        new MutationObserver((mutations) => {
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (!(node instanceof HTMLElement)) continue;
+                    if (node.matches('.profile-stats') || node.querySelector('.profile-stats')) { tick(); return; }
+                }
+            }
+        }).observe(document.body, { childList: true, subtree: true });
+    }
+
+    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', start);
+    else start();
+})();
