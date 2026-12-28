@@ -2,7 +2,7 @@
 // @name         Narrow.one - 3D Depth & True Colors (Funky FSA Edition)
 // @version      7.2
 // @description  Restores 3D relief, vibrant clean colors without purple tint or contrast changes.
-// @author       CoZmicZ (Modified)
+// @author       N1|ֆ𝔢𝔧𝔬
 // @match        https://narrow.one/*
 // @grant        none
 // @run-at       document-start
