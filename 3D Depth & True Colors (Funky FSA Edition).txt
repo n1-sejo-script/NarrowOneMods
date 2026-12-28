@@ -1,0 +1,219 @@
+// ==UserScript==
+// @name         Narrow.one - 3D Depth & True Colors (Funky FSA Edition)
+// @version      7.2
+// @description  Restores 3D relief, vibrant clean colors without purple tint or contrast changes.
+// @author       CoZmicZ (Modified)
+// @match        https://narrow.one/*
+// @grant        none
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /*
+     * ==========================================
+     * SETTINGS (FUNKY FSA)
+     * ==========================================
+     */
+
+    // --- 1. Soleil principal ---
+    const SUN_DIR = 'normalize(vec3(0.4, 0.8, 0.45))';
+    const SUN_COLOR = 'vec3(1.0, 0.98, 0.92)';
+    const SUN_STRENGTH = '1.20';
+
+    // --- 2. 3e Lumière : Rim Light (Doré chaud - évite le violet) ---
+    const RIM_DIR = 'normalize(vec3(-0.4, 0.25, -0.45))';
+    const RIM_COLOR = 'vec3(1.0, 0.75, 0.35)'; 
+    const RIM_STRENGTH = '0.55';
+
+    // --- 3. Éclairage Ambiant & Ombres Clean ---
+    const AMBIENT_LIGHT = '0.52';
+    const SHADOW_MIN = '0.42';
+    const BOUNCE_COLOR = 'vec3(0.40, 0.45, 0.30)';
+    const SKY_AMBIENT_COLOR = 'vec3(0.55, 0.80, 1.0)'; // Cyan/Bleu pur sans magenta
+
+
+    /*
+     * ==========================================
+     * PATCH WORLD OBJECTS
+     * ==========================================
+     */
+
+    function patchWorldShader(src) {
+
+        if (!src.includes('varying vec4 worldPos')) return src;
+        if (!src.includes('gl_FragColor')) return src;
+
+        if (src.includes('skydome') || src.includes('skyDome')) return src;
+        if (src.includes('_SunMod_')) return src;
+
+        if (!src.includes('#version 300 es') && !src.includes('GL_OES_standard_derivatives')) {
+            src = '#extension GL_OES_standard_derivatives : enable\n' + src;
+        }
+
+        const match = src.match(/gl_FragColor\s*=/);
+        if (!match) return src;
+
+        const idx = match.index;
+        const semi = src.indexOf(';', idx);
+        if (semi === -1) return src;
+
+        const before = src.slice(0, idx);
+        const original = src.slice(idx, semi + 1);
+        const after = src.slice(semi + 1);
+
+        const injected = `
+
+    // ==========================================
+    // _SunMod_ 3D Relief & Vibrant Funky FSA
+    // ==========================================
+
+    {
+        vec3 _sm_normal = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+        vec3 _sm_sun = ${SUN_DIR};
+
+        float _sm_ndotl = dot(_sm_normal, _sm_sun);
+
+        // Relief 3D préservé sans casser le contraste
+        float _sm_light = smoothstep(-0.10, 0.85, _sm_ndotl);
+        float _sm_shadow = mix(${SHADOW_MIN}, 1.0, _sm_light);
+
+        ${original}
+
+        // 1. Lumière Ambiante Clean (Ciel + Sol)
+        vec3 _sm_globalAmbient = vec3(${AMBIENT_LIGHT});
+        float _sm_skyFactor = _sm_normal.y * 0.5 + 0.5;
+        vec3 _sm_ambientIllum = _sm_globalAmbient + mix(vec3(0.0), ${SKY_AMBIENT_COLOR} * 0.08, _sm_skyFactor);
+
+        float _sm_bounceFactor = clamp(-_sm_normal.y, 0.0, 1.0);
+        _sm_ambientIllum += ${BOUNCE_COLOR} * _sm_bounceFactor * 0.06;
+
+        gl_FragColor.rgb *= _sm_ambientIllum;
+
+        // 2. Soleil principal (Conserve la texture d'origine)
+        float _sm_sunAmount = max(_sm_ndotl, 0.0);
+        vec3 _sm_sunIllum = vec3(1.0) + (${SUN_COLOR} * _sm_sunAmount * ${SUN_STRENGTH} * 0.85);
+        gl_FragColor.rgb *= _sm_sunIllum;
+
+        // 3. Rim Light (Doré chaud - rehausse les volumes sans virer au violet)
+        vec3 _sm_rimSun = ${RIM_DIR};
+        float _sm_rimAmount = max(dot(_sm_normal, _sm_rimSun), 0.0);
+        float _sm_rimCurve = pow(_sm_rimAmount, 1.3);
+        gl_FragColor.rgb += gl_FragColor.rgb * ${RIM_COLOR} * _sm_rimCurve * ${RIM_STRENGTH};
+
+        // Ombres neutres sans reflet parasite
+        vec3 _sm_shadowColor = mix(${SKY_AMBIENT_COLOR} * 0.08 + vec3(0.92), vec3(1.0), _sm_shadow);
+        gl_FragColor.rgb *= _sm_shadowColor;
+
+        // Reflet spéculaire subtil
+        vec3 _sm_viewDir = normalize(vec3(0.0, 0.0, 1.0));
+        vec3 _sm_halfVector = normalize(_sm_sun + _sm_viewDir);
+        float _sm_specular = pow(max(dot(_sm_normal, _sm_halfVector), 0.0), 16.0);
+        gl_FragColor.rgb += ${SUN_COLOR} * _sm_specular * 0.010 * _sm_sunAmount;
+
+        // --- ENRICHISSEMENT DES COULEURS (Vibrance inline +25% sans changer le contraste) ---
+        float _sm_luminance = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+        gl_FragColor.rgb = mix(vec3(_sm_luminance), gl_FragColor.rgb, 1.25);
+
+        gl_FragColor.rgb = clamp(gl_FragColor.rgb, 0.0, 1.0);
+    }
+`;
+        return before + injected + after;
+    }
+
+    /*
+     * ==========================================
+     * PATCH SKY
+     * ==========================================
+     */
+    function patchSkyShader(src) {
+        if (!src.includes('gl_FragColor')) return src;
+        if (!src.includes('skydome') && !src.includes('skyDome')) return src;
+        if (!src.includes('varying vec4 worldPos')) return src;
+        if (src.includes('_SunModSky_')) return src;
+
+        const match = src.match(/gl_FragColor\s*=/);
+        if (!match) return src;
+
+        const idx = match.index;
+        const semi = src.indexOf(';', idx);
+        if (semi === -1) return src;
+
+        const before = src.slice(0, idx);
+        const original = src.slice(idx, semi + 1);
+        const after = src.slice(semi + 1);
+
+        const skySun = `
+    // ==========================================
+    // _SunModSky_ Funky FSA
+    // ==========================================
+    {
+        ${original}
+
+        vec3 _sm_sunDir = ${SUN_DIR};
+        vec3 _sm_skyDir = normalize(worldPos.xyz);
+        float _sm_sunDot = dot(_sm_skyDir, _sm_sunDir);
+
+        float _sm_disc = smoothstep(0.9992, 0.9998, _sm_sunDot);
+        float _sm_halo = smoothstep(0.94, 0.999, _sm_sunDot);
+
+        vec3 _sm_sunColor = ${SUN_COLOR};
+
+        gl_FragColor.rgb += _sm_sunColor * _sm_disc * 1.6;
+        gl_FragColor.rgb += _sm_sunColor * _sm_halo * 0.15;
+
+        // Rim light sur le ciel
+        vec3 _sm_rimDir = ${RIM_DIR};
+        float _sm_rimDot = dot(_sm_skyDir, _sm_rimDir);
+        float _sm_rimDisc = smoothstep(0.998, 0.9995, _sm_rimDot);
+        float _sm_rimHalo = smoothstep(0.92, 0.998, _sm_rimDot);
+
+        gl_FragColor.rgb += ${RIM_COLOR} * _sm_rimDisc * 1.2;
+        gl_FragColor.rgb += ${RIM_COLOR} * _sm_rimHalo * 0.20;
+
+        // Boost de couleur du ciel (Funky FSA)
+        float _sm_skyLum = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+        gl_FragColor.rgb = mix(vec3(_sm_skyLum), gl_FragColor.rgb, 1.20);
+
+        gl_FragColor.rgb = clamp(gl_FragColor.rgb, 0.0, 1.0);
+    }
+`;
+        return before + skySun + after;
+    }
+
+    /*
+     * ==========================================
+     * ROUTER & HOOKS
+     * ==========================================
+     */
+    function patchShaderSource(src) {
+        if (typeof src !== 'string') return src;
+        if (src.includes('skydome') || src.includes('skyDome')) return patchSkyShader(src);
+        if (src.includes('gl_FragColor')) return patchWorldShader(src);
+        return src;
+    }
+
+    function installHook(proto, label) {
+        if (!proto || !proto.shaderSource) return;
+        const original = proto.shaderSource;
+
+        proto.shaderSource = function (shader, source) {
+            if (typeof source === 'string') {
+                try {
+                    source = patchShaderSource(source);
+                } catch (e) {
+                    console.warn('[SunMod] Patch failed:', e);
+                }
+            }
+            return original.call(this, shader, source);
+        };
+        console.log('[SunMod] Hooked ' + label);
+    }
+
+    installHook(window.WebGLRenderingContext.prototype, 'WebGL1');
+    if (window.WebGL2RenderingContext) {
+        installHook(window.WebGL2RenderingContext.prototype, 'WebGL2');
+    }
+
+})();
