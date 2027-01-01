@@ -1,0 +1,370 @@
+// ==UserScript==
+// @name         Narrow.One - Left-Hand Lantern
+// @namespace    narrow-one-lanterne
+// @version      0.4
+// @description  A lantern in your left hand that lights up your surroundings at night. Visual only. L: turn on / off.
+// @author       N1|ֆ𝔢𝔧𝔬 . adapted from zooper
+// @match        https://narrow.one/*
+// @match        https://*.narrow.one/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  if (window.__lanterne) return;
+  window.__lanterne = true;
+
+  // ---- Réglages ----
+  const TOUCHE = 'KeyL';
+  const COTE = -1;                 // -1 = à gauche, 1 = à droite
+  const HAUTEUR = -0.46;           // position à l'écran : -1 = tout en bas, 0 = milieu
+  const ECART = 0.60;              // 0 = milieu, 1 = bord de l'écran
+  const TAILLE = 2.0;
+  const PORTEE = 12;               // distance éclairée
+  const FORCE = 2.8;               // puissance de la lumière
+  const NOIRCEUR = 1.5;            // plus petit = nuit plus claire, plus grand = plus sombre
+  const SUIVI = 1.0;               // mouvements quand tu marches
+  const INERTIE = 1.0;             // mouvements quand tu tournes
+
+  let allume = true;
+
+  const uniforms = {
+    lantTemps: { value: 0 },
+    lantPos: { value: [0, 0, 0] },
+    lantForce: { value: 0 },
+    lantAncre: { value: [COTE * ECART, HAUTEUR] },
+    lantPente: { value: 0 },
+  };
+
+  // ---- Écouter le jeu (three.js annonce ses scènes ici) ----
+  const scenes = [];
+  const precedent = window.__THREE_DEVTOOLS__;
+  window.__THREE_DEVTOOLS__ = {
+    dispatchEvent(event) {
+      try { if (precedent && precedent.dispatchEvent) precedent.dispatchEvent(event); } catch (e) {}
+      const scene = event && event.detail;
+      if (scene && scene.isScene) scenes.push(new WeakRef(scene));
+    },
+  };
+
+  function classeDeBase(objet, drapeau) {
+    for (let p = Object.getPrototypeOf(objet); p; p = Object.getPrototypeOf(p)) {
+      if (Object.prototype.hasOwnProperty.call(p, drapeau)) return p.constructor;
+    }
+    return objet.constructor;
+  }
+
+  // ---- La lumière sur la map et les joueurs ----
+  const CODE_LUMIERE = `
+    uniform vec3 lantPos;
+    uniform float lantForce;
+    vec3 lanternLight(vec3 col) {
+      if (lantForce <= 0.0) return col;
+      vec3 n = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+      vec3 raw = clamp(col / max(colorMultiplier, vec3(0.01)), 0.0, 1.0);
+      vec3 to = lantPos - worldPos.xyz;
+      float d = length(to), far = d / ${PORTEE.toFixed(1)};
+      if (far >= 1.0) return col;
+      float fall = 1.0 - far * far;
+      vec3 sum = vec3(1.0, 0.54, 0.23) * lantForce * (fall * fall / (1.0 + d * d * 0.22))
+        * clamp(dot(n, to / max(d, 0.001)) * 0.85 + 0.15, 0.0, 1.0);
+      vec3 lit = raw * sum;
+      return col + lit / (1.0 + 1.7 * max(lit.r, max(lit.g, lit.b)));
+    }
+    vec3 lanternPlayer(vec3 col) {
+      vec3 raw = clamp(col / max(colorMultiplier, vec3(0.01)), 0.0, 1.0), fire = lanternLight(col) - col;
+      float power = max(fire.r, max(fire.g, fire.b)) / max(max(raw.r, max(raw.g, raw.b)), 0.05);
+      vec3 lit = col + mix(fire, raw * power * vec3(1.0, 0.8, 0.62), 0.7);
+      return min(lit, max(col, raw * vec3(0.93, 0.96, 1.09)));   // jamais plus clair qu'en plein jour
+    }`;
+
+  const JOUEURS = /^(default(Double)?Skinned|bowMorph(Double)?)$/;
+  const modifies = new WeakMap(), miens = new WeakSet();
+
+  function modifierMateriau(ancien, outils) {
+    if (!ancien || miens.has(ancien) || !(/^default(Double)?$/.test(ancien.name) || JOUEURS.test(ancien.name))) return ancien;
+    if (!ancien.uniforms || !ancien.uniforms.colorMultiplier || ancien.fragmentShader.includes('lanternLight')) return ancien;
+    if (modifies.has(ancien)) return modifies.get(ancien);
+    const ligne = ancien.fragmentShader.match(/vec3 col = [^;]+;/), main = 'void main(){';
+    if (!ligne || !ancien.fragmentShader.includes(main) || !/varying\s+vec4\s+worldPos/.test(ancien.fragmentShader)) {
+      modifies.set(ancien, ancien);
+      return ancien;
+    }
+    const avant = ancien.fragmentShader.slice(0, ancien.fragmentShader.indexOf(main));
+    const declare = /uniform\s+vec3\s+colorMultiplier\b/.test(avant);
+    Object.assign(ancien.uniforms, { lantPos: uniforms.lantPos, lantForce: uniforms.lantForce });
+    const appel = JOUEURS.test(ancien.name) ? ' col = lanternPlayer(col);' : ' col = lanternLight(col);';
+    const materiau = new outils.Material({
+      name: ancien.name, side: ancien.side, transparent: ancien.transparent, depthWrite: ancien.depthWrite,
+      depthTest: ancien.depthTest, vertexColors: ancien.vertexColors, vertexShader: ancien.vertexShader,
+      fragmentShader: ancien.fragmentShader.replace(ligne[0], ligne[0] + appel)
+        .replace(main, `${declare ? '' : 'uniform vec3 colorMultiplier;'}${CODE_LUMIERE}\n${main}`),
+    });
+    materiau.blending = ancien.blending;
+    materiau.extensions = { derivatives: true };
+    materiau.uniforms = ancien.uniforms;   // le jeu continue à mettre à jour brouillard et animations
+    ancien.addEventListener('dispose', () => materiau.dispose());
+    modifies.set(ancien, materiau);
+    miens.add(materiau);
+    return materiau;
+  }
+
+  function modifierMesh(mesh, outils) {
+    const ancien = mesh.material;
+    if (!ancien) return;
+    if (Array.isArray(ancien)) {
+      if (ancien.some((m) => modifierMateriau(m, outils) !== m)) mesh.material = ancien.map((m) => modifierMateriau(m, outils));
+    } else {
+      const nouveau = modifierMateriau(ancien, outils);
+      if (nouveau !== ancien) mesh.material = nouveau;
+    }
+  }
+
+  // ---- La lanterne dans la main ----
+  // Elle est placée directement par rapport à l'écran : un mod qui met l'arc en miroir ne la déplace pas.
+  const VERTEX = `
+    attribute vec3 tint;
+    attribute float kind;     // 0 métal, 1 verre, 2 halo
+    uniform float lantTemps;
+    uniform float lantPente;
+    uniform vec2 lantAncre;
+    varying vec3 vTint;
+    varying vec3 vAt;
+    varying float vKind;
+    void main() {
+      vTint = tint;
+      vKind = kind;
+      vAt = position;
+      vec3 p = position * ${TAILLE.toFixed(2)};
+      float a = 0.55;                                   // un peu tournée, pour voir le volume
+      p.xz = vec2(p.x * cos(a) + p.z * sin(a), p.z * cos(a) - p.x * sin(a));
+      float b = sin(lantTemps * 1.7) * 0.035;           // léger balancement autour de la main
+      vec2 q = p.xy - vec2(0.0, 0.19);
+      p.xy = vec2(q.x * cos(b) - q.y * sin(b), q.x * sin(b) + q.y * cos(b)) + vec2(0.0, 0.19);
+      if (kind < 1.5) {                                 // dessus visible en regardant en bas, dessous en haut
+        float t = -lantPente;
+        vec2 r = p.yz - vec2(0.06, 0.0);
+        p.yz = vec2(r.x * cos(t) - r.y * sin(t), r.x * sin(t) + r.y * cos(t)) + vec2(0.06, 0.0);
+      }
+      float w = 1.0 - p.z;
+      vec2 echelle = vec2(abs(projectionMatrix[0][0]), abs(projectionMatrix[1][1]));
+      gl_Position = vec4(lantAncre * w + p.xy * echelle, (-0.995 - p.z * 0.01) * w, w);   // toujours devant l'arc
+    }`;
+
+  const FRAGMENT = `
+    precision highp float;
+    uniform float lantTemps;
+    varying vec3 vTint;
+    varying vec3 vAt;
+    varying float vKind;
+    void main() {
+      float t = lantTemps;
+      float vacille = 1.0 + 0.10 * (sin(t * 7.3) * 0.5 + sin(t * 13.7) * 0.3 + sin(t * 23.1) * 0.2);
+      if (vKind > 1.5) {
+        float doux = max(1.0 - length(vAt.xy - vec2(0.0, -0.01)) / 0.30, 0.0);
+        gl_FragColor = vec4(vec3(1.0, 0.60, 0.26) * doux * doux * doux * 0.55 * vacille, 1.0);
+      } else if (vKind > 0.5) {
+        float coeur = max(1.0 - length((vAt.xy - vec2(0.0, -0.025)) * vec2(1.7, 1.0)) / 0.085, 0.0);
+        vec3 c = mix(vec3(0.95, 0.55, 0.16), vec3(1.0, 0.95, 0.70), coeur);
+        gl_FragColor = vec4(c * (0.92 + 0.08 * vacille), 1.0);
+      } else {
+        gl_FragColor = vec4(vTint * vacille, 1.0);
+      }
+    }`;
+
+  function formeLanterne() {
+    const pos = [], teinte = [], type = [];
+    const FER = [0.16, 0.12, 0.09], GANT = [0.30, 0.17, 0.08];
+    const face = (a, b, c, d, couleur, ombre, k) => {
+      for (const p of [a, b, c, a, c, d]) { pos.push(...p); teinte.push(...couleur.map((v) => v * ombre)); type.push(k); }
+    };
+    // boîte dont le haut peut être plus étroit ou plus large que le bas
+    const bloc = (x, y0, y1, z, bas, haut, couleur, k = 0) => {
+      const coin = (sx, sz, h) => [x + sx * (h ? haut : bas), h ? y1 : y0, z + sz * (h ? haut : bas)];
+      face(coin(-1, 1, 0), coin(1, 1, 0), coin(1, 1, 1), coin(-1, 1, 1), couleur, 1.15, k);
+      face(coin(1, 1, 0), coin(1, -1, 0), coin(1, -1, 1), coin(1, 1, 1), couleur, 0.80, k);
+      face(coin(-1, -1, 0), coin(-1, 1, 0), coin(-1, 1, 1), coin(-1, -1, 1), couleur, 0.65, k);
+      face(coin(1, -1, 0), coin(-1, -1, 0), coin(-1, -1, 1), coin(1, -1, 1), couleur, 0.55, k);
+      face(coin(-1, 1, 1), coin(1, 1, 1), coin(1, -1, 1), coin(-1, -1, 1), couleur, 1.45, k);
+      face(coin(-1, -1, 0), coin(1, -1, 0), coin(1, 1, 0), coin(-1, 1, 0), couleur, 0.50, k);
+    };
+    bloc(0, -0.125, -0.095, 0, 0.068, 0.078, FER);                 // socle
+    bloc(0, -0.095, 0.055, 0, 0.055, 0.060, FER, 1);               // verre
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) bloc(sx * 0.060, -0.095, 0.055, sz * 0.060, 0.008, 0.008, FER);
+    bloc(0, 0.055, 0.075, 0, 0.080, 0.080, FER);                   // rebord
+    bloc(0, 0.075, 0.125, 0, 0.072, 0.022, FER);                   // toit
+    for (const s of [-1, 1]) bloc(s * 0.035, 0.120, 0.185, 0, 0.007, 0.007, FER);   // anse
+    bloc(0, 0.180, 0.194, 0, 0.042, 0.042, FER);
+    bloc(0, 0.168, 0.222, 0, 0.036, 0.036, GANT);                  // poing
+    return { pos, teinte, type };
+  }
+
+  function creerMesh(outils, forme, halo) {
+    const geo = new outils.Geometry();
+    geo.setAttribute('position', new outils.Attribute(new Float32Array(forme.pos), 3));
+    geo.setAttribute('tint', new outils.Attribute(new Float32Array(forme.teinte), 3));
+    geo.setAttribute('kind', new outils.Attribute(new Float32Array(forme.type), 1));
+    const mesh = new outils.Mesh(geo, new outils.Material({
+      uniforms: { lantTemps: uniforms.lantTemps, lantAncre: uniforms.lantAncre, lantPente: uniforms.lantPente },
+      vertexShader: VERTEX, fragmentShader: FRAGMENT, side: 2,
+      transparent: halo, blending: halo ? 2 : 1, depthTest: !halo, depthWrite: !halo,
+    }));
+    mesh.name = halo ? 'lanterne_halo' : 'lanterne';
+    mesh.frustumCulled = false;
+    mesh.renderOrder = halo ? 2000 : 1000;
+    mesh.raycast = () => {};
+    return mesh;
+  }
+
+  function creerLanterne(outils) {
+    const pos = [], teinte = [], type = [];
+    for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]) {
+      pos.push(x * 0.30, y * 0.30 - 0.01, 0); teinte.push(0, 0, 0); type.push(2);
+    }
+    return [creerMesh(outils, formeLanterne(), false), creerMesh(outils, { pos, teinte, type }, true)];
+  }
+
+  // ---- Suivre les mouvements de l'arc + inertie ----
+  let arcSuivi = null, repos = [0, 0, 0];
+  let sourisX = 0, sourisY = 0, avantImage = performance.now();
+  const elan = [0, 0], vitesse = [0, 0];
+
+  window.addEventListener('mousemove', (e) => {
+    if (!document.pointerLockElement) return;
+    sourisX += e.movementX;
+    sourisY += e.movementY;
+  }, true);
+
+  function suivreArc(scene, camera) {
+    const conteneur = scene.children.find((o) => o.name === 'FirstPersonObjContainer');
+    if (!conteneur || !camera) return;
+    let arc = null;
+    conteneur.traverseVisible((o) => { if (!arc && o.isMesh) arc = o; });
+    const maintenant = performance.now();
+    const dt = Math.min((maintenant - avantImage) / 1000, 0.05);
+    avantImage = maintenant;
+    const pousse = [-sourisX, sourisY];
+    sourisX = sourisY = 0;
+    for (let i = 0; i < 2; i++) {
+      vitesse[i] += pousse[i] * 0.006 * INERTIE;
+      vitesse[i] += (-60 * elan[i] - 9 * vitesse[i]) * dt;   // ressort : revient à sa place
+      elan[i] = Math.max(-0.2, Math.min(0.2, elan[i] + vitesse[i] * dt));
+    }
+    let marche = [0, 0];
+    if (arc) {
+      const v = camera.matrixWorldInverse.elements, m = arc.matrixWorld.elements;
+      const p = [0, 1, 2].map((i) => v[i] * m[12] + v[i + 4] * m[13] + v[i + 8] * m[14] + v[i + 12]);
+      if (arc !== arcSuivi) { arcSuivi = arc; repos = p.slice(); }
+      repos = repos.map((r, i) => r + (p[i] - r) * 0.04);
+      const proj = camera.projectionMatrix.elements;
+      const profondeur = Math.max(-p[2], 0.5);
+      const limite = (x) => Math.max(-0.12, Math.min(0.12, x * SUIVI));
+      marche = [
+        limite((p[0] - repos[0]) * proj[0] / profondeur),
+        limite((p[1] - repos[1]) * proj[5] / profondeur),
+      ];
+    }
+    uniforms.lantAncre.value = [COTE * ECART + marche[0] + elan[0], HAUTEUR + marche[1] + elan[1] - uniforms.lantPente.value * 0.25];
+  }
+
+  // ---- La nuit ----
+  // Couleur de la map, puis ciel et brouillard de haut en bas. Pas d'étoiles, pas de lune.
+  const NUIT = [[0.150, 0.200, 0.340], [0.004, 0.006, 0.018], [0.009, 0.014, 0.034], [0.015, 0.023, 0.050]]
+    .map((c) => c.map((v) => v / NOIRCEUR));
+  const NOMS = ['colorMultiplier', 'skyHighCol', 'skyMidCol', 'skyLowCol'];
+  const mondes = new WeakMap();
+
+  // Les couleurs sont changées juste avant le dessin de la scène et remises juste après.
+  function surveiller(scene, materiaux, mains) {
+    let monde = mondes.get(scene);
+    if (!monde) {
+      monde = { changes: [] };
+      mondes.set(scene, monde);
+      const remettre = () => {
+        for (const [c, r, g, b] of monde.changes) { c.r = r; c.g = g; c.b = b; }
+        monde.changes.length = 0;
+      };
+      const avant = scene.onBeforeRender, apres = scene.onAfterRender;
+      scene.onBeforeRender = function (renderer, s, camera) {
+        if (avant) avant.apply(this, arguments);
+        remettre();
+        if (!allume) return;
+        if (monde.mains) {
+          try { suivreArc(s, camera); } catch (e) { console.warn('[Lanterne]', e); }
+        }
+        if (!monde.mains && camera) {   // la lumière part de la lanterne : devant, un peu à gauche et plus bas que les yeux
+          const e = camera.matrixWorld.elements;
+          uniforms.lantPos.value = [0, 1, 2].map((i) => e[12 + i] + e[i] * COTE * 0.45 - e[8 + i] * 0.6 - (i === 1 ? 0.2 : 0));
+          uniforms.lantPente.value = Math.max(-1.2, Math.min(1.2, Math.asin(Math.max(-1, Math.min(1, -e[9])))));
+        }
+        const vus = new Set();
+        for (const u of monde.materiaux) NOMS.forEach((nom, i) => {
+          const c = u[nom] && u[nom].value;
+          if (!c || !c.isColor || vus.has(c)) return;
+          vus.add(c);
+          monde.changes.push([c, c.r, c.g, c.b]);
+          // tes mains et ton arc sont un peu éclairés par la lanterne
+          [c.r, c.g, c.b] = monde.mains && !i ? [0.42, 0.34, 0.34] : NUIT[i];
+        });
+      };
+      scene.onAfterRender = function () { remettre(); if (apres) apres.apply(this, arguments); };
+    }
+    Object.assign(monde, { materiaux, mains });
+  }
+
+  // ---- Mise à jour ----
+  let outils = null;
+  const lanternes = new WeakMap();
+
+  function miseAJour() {
+    for (let i = scenes.length - 1; i >= 0; i--) {
+      const scene = scenes[i].deref();
+      if (!scene) { scenes.splice(i, 1); continue; }
+      let ciel = null;
+      const materiaux = new Set();
+      scene.traverse((o) => {
+        if (o.name === 'skydome' && o.isMesh) ciel = o;
+        if (/^lanterne/.test(o.name)) return;
+        for (const m of o.material ? [].concat(o.material) : []) if (m.uniforms && m.uniforms.colorMultiplier) materiaux.add(m.uniforms);
+      });
+      if (ciel) {
+        outils = {
+          Geometry: classeDeBase(ciel.geometry, 'isBufferGeometry'), Mesh: classeDeBase(ciel, 'isMesh'),
+          Attribute: classeDeBase(ciel.geometry.attributes.position, 'isBufferAttribute'),
+          Material: classeDeBase([].concat(ciel.material)[0], 'isShaderMaterial'),
+        };
+        if (allume) scene.traverse((o) => { if (o.isMesh) modifierMesh(o, outils); });
+        surveiller(scene, materiaux, false);
+        continue;
+      }
+      const conteneur = scene.children.find((o) => o.name === 'FirstPersonObjContainer');
+      if (!conteneur) continue;
+      if (outils) {
+        if (!lanternes.has(scene)) lanternes.set(scene, creerLanterne(outils));
+        for (const mesh of lanternes.get(scene)) {
+          if (mesh.parent !== scene) scene.add(mesh);
+          mesh.visible = allume && conteneur.visible;
+        }
+      }
+      surveiller(scene, materiaux, true);
+    }
+  }
+  setInterval(() => { try { miseAJour(); } catch (e) { console.warn('[Lanterne]', e); } }, 400);
+
+  (function image() {
+    requestAnimationFrame(image);
+    const t = (performance.now() / 1000) % 3000;
+    uniforms.lantTemps.value = t;
+    const vacille = Math.sin(t * 7.3) * 0.5 + Math.sin(t * 13.7) * 0.3 + Math.sin(t * 23.1) * 0.2;
+    uniforms.lantForce.value = allume ? FORCE * (1 + 0.12 * vacille) : 0;
+  })();
+
+  window.addEventListener('keydown', (e) => {
+    const cible = e.target;
+    if (e.code !== TOUCHE || e.repeat || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (cible && (cible.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(cible.tagName))) return;   // chat
+    allume = !allume;
+    miseAJour();
+  }, true);
+})();
