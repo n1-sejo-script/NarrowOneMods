@@ -1,0 +1,484 @@
+// ==UserScript==
+// @name         Narrow.One - Left-Hand Torch
+// @namespace    narrow-one-torche
+// @version      1.2
+// @description  A burning torch in your left hand: unstable, reddish light at night. Visual only. L: turn on / off.
+// @author       N1|ֆ𝔢𝔧𝔬 . adapted from zooper
+// @match        https://narrow.one/*
+// @match        https://*.narrow.one/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  if (window.__torche) return;
+  window.__torche = true;
+
+  // ---- Réglages ----
+  const TOUCHE = 'KeyL';
+  const COTE = -1;                 // -1 = à gauche, 1 = à droite
+  const HAUTEUR = -0.48;           // position à l'écran : -1 = tout en bas, 0 = milieu
+  const ECART = 0.60;              // 0 = milieu, 1 = bord de l'écran
+  const TAILLE = 1.9;
+  const PORTEE = 12;               // distance éclairée
+  const FORCE = 3.0;               // puissance de la lumière
+  const INSTABILITE = 1.0;         // 0 = flamme calme, 1 = instable, 1.5 = tempête
+  const COULEUR = [1.0, 0.28, 0.07];   // rouge, vert, bleu : baisse le 2e chiffre pour plus rouge
+  const NOIRCEUR = 1.5;            // plus petit = nuit plus claire, plus grand = plus sombre
+  const SUIVI = 1.0;               // mouvements quand tu marches
+  const INERTIE = 1.0;             // mouvements quand tu tournes
+
+  let allume = true;
+
+  const uniforms = {
+    torcheTemps: { value: 0 },
+    torchePos: { value: [0, 0, 0] },
+    torcheForce: { value: 0 },
+    torcheFeu: { value: 1 },       // intensité de la flamme à cet instant
+    torcheVent: { value: 0 },      // la flamme se couche quand tu tournes
+    torcheAncre: { value: [COTE * ECART, HAUTEUR] },
+    torchePente: { value: 0 },
+  };
+
+  // ---- L'instabilité de la flamme ----
+  const hasard = (n) => { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); };
+  const bruit = (x) => {
+    const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f);
+    return hasard(i) + (hasard(i + 1) - hasard(i)) * u;
+  };
+  function intensite(t) {
+    const agite = (bruit(t * 5) - 0.5) * 0.55 + (bruit(t * 13 + 7) - 0.5) * 0.40 + (bruit(t * 27 + 3) - 0.5) * 0.22;
+    const creux = Math.max(0, bruit(t * 2.3 + 71) - 0.62) * 1.5;     // la flamme manque de s'étouffer
+    const sursaut = Math.max(0, bruit(t * 3.1 + 13) - 0.72) * 1.4;   // elle repart d'un coup
+    return Math.max(0.35, Math.min(1.6, 1 + (agite - creux + sursaut) * INSTABILITE));
+  }
+
+  // ---- Écouter le jeu (three.js annonce ses scènes ici) ----
+  const scenes = [];
+  const precedent = window.__THREE_DEVTOOLS__;
+  window.__THREE_DEVTOOLS__ = {
+    dispatchEvent(event) {
+      try { if (precedent && precedent.dispatchEvent) precedent.dispatchEvent(event); } catch (e) {}
+      const scene = event && event.detail;
+      if (scene && scene.isScene) scenes.push(new WeakRef(scene));
+    },
+  };
+
+  function classeDeBase(objet, drapeau) {
+    for (let p = Object.getPrototypeOf(objet); p; p = Object.getPrototypeOf(p)) {
+      if (Object.prototype.hasOwnProperty.call(p, drapeau)) return p.constructor;
+    }
+    return objet.constructor;
+  }
+
+  // ---- La lumière sur la map et les joueurs ----
+  const CODE_LUMIERE = `
+    uniform vec3 torchePos;
+    uniform float torcheForce;
+    vec3 torcheLight(vec3 col) {
+      if (torcheForce <= 0.0) return col;
+      vec3 n = normalize(cross(dFdx(worldPos.xyz), dFdy(worldPos.xyz)));
+      vec3 raw = clamp(col / max(colorMultiplier, vec3(0.01)), 0.0, 1.0);
+      vec3 to = torchePos - worldPos.xyz;
+      float d = length(to), far = d / ${PORTEE.toFixed(1)};
+      if (far >= 1.0) return col;
+      float fall = 1.0 - far * far;
+      vec3 sum = vec3(${COULEUR.map((v) => v.toFixed(3)).join(', ')}) * torcheForce * (fall * fall / (1.0 + d * d * 0.22))
+        * clamp(dot(n, to / max(d, 0.001)) * 0.85 + 0.15, 0.0, 1.0);
+      vec3 lit = raw * sum;
+      return col + lit / (1.0 + 1.7 * max(lit.r, max(lit.g, lit.b)));
+    }
+    vec3 torchePlayer(vec3 col) {
+      vec3 raw = clamp(col / max(colorMultiplier, vec3(0.01)), 0.0, 1.0), fire = torcheLight(col) - col;
+      float power = max(fire.r, max(fire.g, fire.b)) / max(max(raw.r, max(raw.g, raw.b)), 0.05);
+      vec3 lit = col + mix(fire, raw * power * vec3(1.0, 0.66, 0.50), 0.7);
+      return min(lit, max(col, raw * vec3(0.93, 0.96, 1.09)));   // jamais plus clair qu'en plein jour
+    }`;
+
+  const JOUEURS = /^(default(Double)?Skinned|bowMorph(Double)?)$/;
+  const modifies = new WeakMap(), miens = new WeakSet();
+
+  function modifierMateriau(ancien, outils) {
+    if (!ancien || miens.has(ancien) || !(/^default(Double)?$/.test(ancien.name) || JOUEURS.test(ancien.name))) return ancien;
+    if (!ancien.uniforms || !ancien.uniforms.colorMultiplier || ancien.fragmentShader.includes('torcheLight')) return ancien;
+    if (modifies.has(ancien)) return modifies.get(ancien);
+    const ligne = ancien.fragmentShader.match(/vec3 col = [^;]+;/), main = 'void main(){';
+    if (!ligne || !ancien.fragmentShader.includes(main) || !/varying\s+vec4\s+worldPos/.test(ancien.fragmentShader)) {
+      modifies.set(ancien, ancien);
+      return ancien;
+    }
+    const avant = ancien.fragmentShader.slice(0, ancien.fragmentShader.indexOf(main));
+    const declare = /uniform\s+vec3\s+colorMultiplier\b/.test(avant);
+    Object.assign(ancien.uniforms, { torchePos: uniforms.torchePos, torcheForce: uniforms.torcheForce });
+    const appel = JOUEURS.test(ancien.name) ? ' col = torchePlayer(col);' : ' col = torcheLight(col);';
+    const materiau = new outils.Material({
+      name: ancien.name, side: ancien.side, transparent: ancien.transparent, depthWrite: ancien.depthWrite,
+      depthTest: ancien.depthTest, vertexColors: ancien.vertexColors, vertexShader: ancien.vertexShader,
+      fragmentShader: ancien.fragmentShader.replace(ligne[0], ligne[0] + appel)
+        .replace(main, `${declare ? '' : 'uniform vec3 colorMultiplier;'}${CODE_LUMIERE}\n${main}`),
+    });
+    materiau.blending = ancien.blending;
+    materiau.extensions = { derivatives: true };
+    materiau.uniforms = ancien.uniforms;   // le jeu continue à mettre à jour brouillard et animations
+    ancien.addEventListener('dispose', () => materiau.dispose());
+    modifies.set(ancien, materiau);
+    miens.add(materiau);
+    return materiau;
+  }
+
+  function modifierMesh(mesh, outils) {
+    const ancien = mesh.material;
+    if (!ancien) return;
+    if (Array.isArray(ancien)) {
+      if (ancien.some((m) => modifierMateriau(m, outils) !== m)) mesh.material = ancien.map((m) => modifierMateriau(m, outils));
+    } else {
+      const nouveau = modifierMateriau(ancien, outils);
+      if (nouveau !== ancien) mesh.material = nouveau;
+    }
+  }
+
+  // ---- La torche dans la main ----
+  // Elle est placée directement par rapport à l'écran : un mod qui met l'arc en miroir ne la déplace pas.
+  const VERTEX = `
+    attribute vec3 tint;
+    attribute float kind;     // 0 solide, 1 braises, 2 halo, 3 flamme
+    uniform float torcheTemps;
+    uniform float torcheFeu;
+    uniform float torcheVent;
+    uniform float torchePente;
+    uniform vec2 torcheAncre;
+    varying vec3 vTint;
+    varying vec3 vAt;
+    varying float vKind;
+    varying float vBord;
+
+    // mouvement de la main, autour du poing
+    vec3 main_(vec3 p) {
+      float t = torcheTemps;
+      float b = ${(-COTE * 0.12).toFixed(3)} + sin(t * 1.7) * 0.03 + sin(t * 4.3) * 0.008;
+      vec2 q = p.xy - vec2(0.0, -0.20);
+      p.xy = vec2(q.x * cos(b) - q.y * sin(b), q.x * sin(b) + q.y * cos(b)) + vec2(0.0, -0.20);
+      return p;
+    }
+
+    void main() {
+      vTint = tint;
+      vKind = kind;
+      vAt = position;
+      vec3 p;
+      vBord = 1.0;
+      if (kind > 2.5) {                                 // flamme 3D : x = angle, y = hauteur, z = couche
+        float a = position.x, h = position.y, c = position.z, t = torcheTemps;
+        float large = (0.40 + 0.60 * smoothstep(0.0, 0.30, h)) * pow(1.0 - h, 0.85);
+        float onde = sin(a * 3.0 + h * 11.0 - t * 13.0 + c * 2.0) * 0.22 + sin(a * 5.0 - h * 17.0 - t * 19.0) * 0.13;
+        float r = 0.072 * (1.0 - 0.30 * c) * large * (1.0 + onde * (0.3 + h));
+        float haut = 0.28 * (1.0 - 0.24 * c) * (0.45 + 0.55 * torcheFeu);
+        float langue = 1.0 + h * (0.22 * sin(a * 2.0 + t * 9.0) + 0.12 * sin(a * 4.0 - t * 15.0));
+        vec3 q = vec3(cos(a) * r, h * haut * langue, sin(a) * r);
+        q.x += (sin(h * 7.0 - t * 10.0) * 0.022 + torcheVent * 0.45 * h) * h;
+        q.z += cos(h * 6.0 - t * 8.0) * 0.018 * h;
+        q.y -= q.z * 0.30;                              // toujours vers le haut, quel que soit ton regard
+        vBord = abs(sin(a));                            // 1 face à toi, 0 sur le contour
+        p = (main_(vec3(0.0, 0.085, 0.0)) + q - vec3(0.0, 0.012, 0.0)) * ${TAILLE.toFixed(2)};
+      } else {
+        p = position;
+        float a = 0.55;                                 // un peu tournée, pour voir le volume
+        if (kind < 1.5) {
+          p.xz = vec2(p.x * cos(a) + p.z * sin(a), p.z * cos(a) - p.x * sin(a));
+          float s = -torchePente * 0.5;                 // dessus visible en regardant en bas
+          vec2 r = p.yz - vec2(0.085, 0.0);
+          p.yz = vec2(r.x * cos(s) - r.y * sin(s), r.x * sin(s) + r.y * cos(s)) + vec2(0.085, 0.0);
+        }
+        p = main_(p) * ${TAILLE.toFixed(2)};
+      }
+      float w = 1.0 - p.z;
+      vec2 echelle = vec2(abs(projectionMatrix[0][0]), abs(projectionMatrix[1][1]));
+      gl_Position = vec4(torcheAncre * w + p.xy * echelle, (-0.995 - p.z * 0.01) * w, w);   // toujours devant l'arc
+    }`;
+
+  const FRAGMENT = `
+    precision highp float;
+    uniform float torcheTemps;
+    uniform float torcheFeu;
+    varying vec3 vTint;
+    varying vec3 vAt;
+    varying float vKind;
+    varying float vBord;
+
+    float points(vec2 p) {
+      vec3 q = fract(vec3(p.xyx) * 0.1031);
+      q += dot(q, q.yzx + 33.33);
+      return fract((q.x + q.y) * q.z);
+    }
+    float doux(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(points(i), points(i + vec2(1.0, 0.0)), f.x), mix(points(i + vec2(0.0, 1.0)), points(i + vec2(1.0, 1.0)), f.x), f.y);
+    }
+
+    void main() {
+      float t = torcheTemps;
+      if (vKind > 2.5) {                                // flamme 3D
+        float h = vAt.y, c = vAt.z;
+        vec3 teinte = c < 0.5 ? vec3(0.80, 0.09, 0.01) : c < 1.5 ? vec3(1.0, 0.36, 0.03) : vec3(1.0, 0.84, 0.42);
+        teinte = mix(teinte, vec3(0.45, 0.02, 0.01), smoothstep(0.35, 0.95, h));
+        float n = doux(vec2(vAt.x * 3.0, h * 5.0 - t * 5.0));
+        float a = (0.55 + 0.17 * c) * smoothstep(0.0, 0.75, vBord) * smoothstep(0.0, 0.10, h)
+          * (1.0 - smoothstep(0.55, 1.0, h + (n - 0.5) * 0.5));
+        gl_FragColor = vec4(teinte * a, a * 0.85);
+      } else if (vKind > 1.5) {                         // halo
+        float d = max(1.0 - length(vAt.xy - vec2(0.0, 0.16)) / 0.32, 0.0);
+        gl_FragColor = vec4(vec3(1.0, 0.28, 0.07) * d * d * d * 0.60 * torcheFeu, 0.0);
+      } else if (vKind > 0.5) {                         // braises
+        float n = doux(vAt.xz * 90.0 + vec2(t * 2.0, -t * 3.0));
+        vec3 c = mix(vec3(0.35, 0.03, 0.01), vec3(1.0, 0.45, 0.06), n * torcheFeu);
+        gl_FragColor = vec4(c, 1.0);
+      } else {                                          // bois, fer, gant : la flamme éclaire surtout le haut
+        float pres = smoothstep(-0.16, 0.08, vAt.y);
+        vec3 c = vTint * (0.75 + 0.25 * torcheFeu) * (1.0 + vec3(0.8, 0.2, 0.0) * pres * torcheFeu);
+        gl_FragColor = vec4(c, 1.0);
+      }
+    }`;
+
+  function formeTorche() {
+    const pos = [], teinte = [], type = [];
+    const BOIS = [0.22, 0.11, 0.05], FER = [0.15, 0.11, 0.09], TISSU = [0.14, 0.08, 0.05], GANT = [0.28, 0.15, 0.07], BRAISE = [0, 0, 0];
+    const face = (a, b, c, d, couleur, ombre, k) => {
+      for (const p of [a, b, c, a, c, d]) { pos.push(...p); teinte.push(...couleur.map((v) => v * ombre)); type.push(k); }
+    };
+    // boîte dont le haut peut être plus étroit ou plus large que le bas
+    const bloc = (x, y0, y1, z, bas, haut, couleur, k = 0) => {
+      const coin = (sx, sz, h) => [x + sx * (h ? haut : bas), h ? y1 : y0, z + sz * (h ? haut : bas)];
+      face(coin(-1, 1, 0), coin(1, 1, 0), coin(1, 1, 1), coin(-1, 1, 1), couleur, 1.15, k);
+      face(coin(1, 1, 0), coin(1, -1, 0), coin(1, -1, 1), coin(1, 1, 1), couleur, 0.80, k);
+      face(coin(-1, -1, 0), coin(-1, 1, 0), coin(-1, 1, 1), coin(-1, -1, 1), couleur, 0.65, k);
+      face(coin(1, -1, 0), coin(-1, -1, 0), coin(-1, -1, 1), coin(1, -1, 1), couleur, 0.55, k);
+      face(coin(-1, 1, 1), coin(1, 1, 1), coin(1, -1, 1), coin(-1, -1, 1), couleur, 1.45, k);
+      face(coin(-1, -1, 0), coin(1, -1, 0), coin(1, 1, 0), coin(-1, 1, 0), couleur, 0.50, k);
+    };
+    bloc(0, -0.34, 0.02, 0, 0.017, 0.023, BOIS);                 // manche
+    bloc(0, -0.225, -0.155, 0, 0.038, 0.038, GANT);              // poing
+    bloc(0.036, -0.172, -0.142, 0.018, 0.013, 0.011, GANT);      // pouce
+    bloc(0, 0.005, 0.025, 0, 0.032, 0.034, FER);                 // bague en fer
+    bloc(0, 0.025, 0.085, 0, 0.032, 0.046, TISSU);               // tissu enroulé
+    bloc(0, 0.040, 0.050, 0, 0.040, 0.042, FER);                 // lien
+    bloc(0, 0.085, 0.102, 0, 0.044, 0.026, BRAISE, 1);           // braises
+    return { pos, teinte, type };
+  }
+
+  // Un rectangle : ses coins, et le type d'effet
+  function carre(coins, k) {
+    const pos = [], teinte = [], type = [];
+    for (const i of [0, 1, 2, 0, 2, 3]) { pos.push(coins[i][0], coins[i][1], 0); teinte.push(0, 0, 0); type.push(k); }
+    return { pos, teinte, type };
+  }
+
+  // La flamme : trois formes en volume l'une dans l'autre (rouge, orange, cœur jaune)
+  function formeFlamme() {
+    const pos = [], teinte = [], type = [], TOURS = 20, ETAGES = 14;
+    for (let c = 0; c < 3; c++) {
+      for (let j = 0; j < ETAGES; j++) for (let i = 0; i < TOURS; i++) {
+        const coin = (di, dj) => [((i + di) / TOURS) * Math.PI * 2, (j + dj) / ETAGES, c];
+        for (const p of [coin(0, 0), coin(1, 0), coin(1, 1), coin(0, 0), coin(1, 1), coin(0, 1)]) {
+          pos.push(...p); teinte.push(0, 0, 0); type.push(3);
+        }
+      }
+    }
+    return { pos, teinte, type };
+  }
+
+  function creerMesh(outils, forme, nom, effet, ordre) {
+    const geo = new outils.Geometry();
+    geo.setAttribute('position', new outils.Attribute(new Float32Array(forme.pos), 3));
+    geo.setAttribute('tint', new outils.Attribute(new Float32Array(forme.teinte), 3));
+    geo.setAttribute('kind', new outils.Attribute(new Float32Array(forme.type), 1));
+    const options = {
+      uniforms: {
+        torcheTemps: uniforms.torcheTemps, torcheFeu: uniforms.torcheFeu, torcheVent: uniforms.torcheVent,
+        torcheAncre: uniforms.torcheAncre, torchePente: uniforms.torchePente,
+      },
+      vertexShader: VERTEX, fragmentShader: FRAGMENT, side: 2,
+      transparent: true, depthTest: !effet, depthWrite: !effet,   // même passe, pour respecter renderOrder
+    };
+    if (effet) Object.assign(options, { blending: 5, blendSrc: 201, blendDst: 205 });   // couleur déjà multipliée par l'alpha
+    const mesh = new outils.Mesh(geo, new outils.Material(options));
+    mesh.name = nom;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = ordre;
+    mesh.raycast = () => {};
+    return mesh;
+  }
+
+  function creerTorche(outils) {
+    const halo = carre([[-0.32, -0.16], [0.32, -0.16], [0.32, 0.48], [-0.32, 0.48]], 2);
+    return [
+      creerMesh(outils, formeTorche(), 'torche', false, 2002),   // en dernier : par-dessus la flamme
+      creerMesh(outils, halo, 'torche_halo', true, 2000),
+      creerMesh(outils, formeFlamme(), 'torche_flamme', true, 2001),
+    ];
+  }
+
+  // ---- Suivre les mouvements de l'arc + inertie ----
+  let arcSuivi = null, repos = [0, 0, 0];
+  let sourisX = 0, sourisY = 0, avantImage = performance.now();
+  const elan = [0, 0], vitesse = [0, 0];
+
+  window.addEventListener('mousemove', (e) => {
+    if (!document.pointerLockElement) return;
+    sourisX += e.movementX;
+    sourisY += e.movementY;
+  }, true);
+
+  function suivreArc(scene, camera) {
+    const conteneur = scene.children.find((o) => o.name === 'FirstPersonObjContainer');
+    if (!conteneur || !camera) return;
+    let arc = null;
+    conteneur.traverseVisible((o) => { if (!arc && o.isMesh) arc = o; });
+    const maintenant = performance.now();
+    const dt = Math.min((maintenant - avantImage) / 1000, 0.05);
+    avantImage = maintenant;
+    const pousse = [-sourisX, sourisY];
+    sourisX = sourisY = 0;
+    for (let i = 0; i < 2; i++) {
+      vitesse[i] += pousse[i] * 0.006 * INERTIE;
+      vitesse[i] += (-60 * elan[i] - 9 * vitesse[i]) * dt;   // ressort : revient à sa place
+      elan[i] = Math.max(-0.2, Math.min(0.2, elan[i] + vitesse[i] * dt));
+    }
+    let marche = [0, 0];
+    if (arc) {
+      const v = camera.matrixWorldInverse.elements, m = arc.matrixWorld.elements;
+      const p = [0, 1, 2].map((i) => v[i] * m[12] + v[i + 4] * m[13] + v[i + 8] * m[14] + v[i + 12]);
+      if (arc !== arcSuivi) { arcSuivi = arc; repos = p.slice(); }
+      repos = repos.map((r, i) => r + (p[i] - r) * 0.04);
+      const proj = camera.projectionMatrix.elements;
+      const profondeur = Math.max(-p[2], 0.5);
+      const limite = (x) => Math.max(-0.12, Math.min(0.12, x * SUIVI));
+      marche = [
+        limite((p[0] - repos[0]) * proj[0] / profondeur),
+        limite((p[1] - repos[1]) * proj[5] / profondeur),
+      ];
+    }
+    uniforms.torcheVent.value = elan[0] + (bruit(maintenant * 0.004) - 0.5) * 0.08 * INSTABILITE;
+    uniforms.torcheAncre.value = [COTE * ECART + marche[0] + elan[0], HAUTEUR + marche[1] + elan[1] - uniforms.torchePente.value * 0.25];
+  }
+
+  // ---- La nuit ----
+  // Couleur de la map, puis ciel et brouillard de haut en bas. Pas d'étoiles, pas de lune.
+  const NUIT = [[0.150, 0.200, 0.340], [0.004, 0.006, 0.018], [0.009, 0.014, 0.034], [0.015, 0.023, 0.050]]
+    .map((c) => c.map((v) => v / NOIRCEUR));
+  const NOMS = ['colorMultiplier', 'skyHighCol', 'skyMidCol', 'skyLowCol'];
+  const mondes = new WeakMap();
+
+  // Les couleurs sont changées juste avant le dessin de la scène et remises juste après.
+  // Une seule torche par image, même si le jeu a plusieurs scènes avec des mains
+  let numeroImage = 0, imagePrise = -1, sceneChoisie = null;
+  function montrerUneSeule(scene, renderer) {
+    const meshes = torches.get(scene);
+    if (!meshes) return;
+    const conteneur = scene.children.find((o) => o.name === 'FirstPersonObjContainer');
+    const possible = allume && !!conteneur && conteneur.visible && !renderer.getRenderTarget();
+    if (possible && imagePrise !== numeroImage) { imagePrise = numeroImage; sceneChoisie = scene; }
+    for (const mesh of meshes) mesh.visible = possible && sceneChoisie === scene;
+  }
+
+  function surveiller(scene, materiaux, mains) {
+    let monde = mondes.get(scene);
+    if (!monde) {
+      monde = { changes: [] };
+      mondes.set(scene, monde);
+      const remettre = () => {
+        for (const [c, r, g, b] of monde.changes) { c.r = r; c.g = g; c.b = b; }
+        monde.changes.length = 0;
+      };
+      const avant = scene.onBeforeRender, apres = scene.onAfterRender;
+      scene.onBeforeRender = function (renderer, s, camera) {
+        if (avant) avant.apply(this, arguments);
+        remettre();
+        montrerUneSeule(s, renderer);
+        if (!allume) return;
+        if (monde.mains) {
+          try { suivreArc(s, camera); } catch (e) { console.warn('[Torche]', e); }
+        }
+        if (!monde.mains && camera) {   // la lumière part de la flamme et danse avec elle
+          const e = camera.matrixWorld.elements, t = uniforms.torcheTemps.value;
+          const danse = [0, 1, 2].map((i) => (bruit(t * 8 + i * 31) - 0.5) * 0.28 * INSTABILITE);
+          uniforms.torchePos.value = [0, 1, 2].map((i) => e[12 + i] + e[i] * COTE * 0.45 - e[8 + i] * 0.6 - (i === 1 ? 0.05 : 0) + danse[i]);
+          uniforms.torchePente.value = Math.max(-1.2, Math.min(1.2, Math.asin(Math.max(-1, Math.min(1, -e[9])))));
+        }
+        const vus = new Set();
+        const feu = uniforms.torcheFeu.value;
+        for (const u of monde.materiaux) NOMS.forEach((nom, i) => {
+          const c = u[nom] && u[nom].value;
+          if (!c || !c.isColor || vus.has(c)) return;
+          vus.add(c);
+          monde.changes.push([c, c.r, c.g, c.b]);
+          // tes mains et ton arc sont éclairés en rouge, au rythme de la flamme
+          [c.r, c.g, c.b] = monde.mains && !i ? [0.30 + 0.18 * feu, 0.26 + 0.05 * feu, 0.30] : NUIT[i];
+        });
+      };
+      scene.onAfterRender = function () { remettre(); if (apres) apres.apply(this, arguments); };
+    }
+    Object.assign(monde, { materiaux, mains });
+  }
+
+  // ---- Mise à jour ----
+  let outils = null;
+  const torches = new WeakMap();
+
+  function miseAJour() {
+    for (let i = scenes.length - 1; i >= 0; i--) {
+      const scene = scenes[i].deref();
+      if (!scene) { scenes.splice(i, 1); continue; }
+      let ciel = null;
+      const materiaux = new Set();
+      scene.traverse((o) => {
+        if (o.name === 'skydome' && o.isMesh) ciel = o;
+        if (/^torche/.test(o.name)) return;
+        for (const m of o.material ? [].concat(o.material) : []) if (m.uniforms && m.uniforms.colorMultiplier) materiaux.add(m.uniforms);
+      });
+      if (ciel) {
+        outils = {
+          Geometry: classeDeBase(ciel.geometry, 'isBufferGeometry'), Mesh: classeDeBase(ciel, 'isMesh'),
+          Attribute: classeDeBase(ciel.geometry.attributes.position, 'isBufferAttribute'),
+          Material: classeDeBase([].concat(ciel.material)[0], 'isShaderMaterial'),
+        };
+        if (allume) scene.traverse((o) => { if (o.isMesh) modifierMesh(o, outils); });
+        surveiller(scene, materiaux, false);
+        continue;
+      }
+      const conteneur = scene.children.find((o) => o.name === 'FirstPersonObjContainer');
+      if (!conteneur) continue;
+      if (outils) {
+        if (!torches.has(scene)) {
+          const meshes = creerTorche(outils);
+          for (const mesh of meshes) mesh.visible = false;   // affichée seulement au moment du dessin
+          torches.set(scene, meshes);
+        }
+        for (const mesh of torches.get(scene)) {
+          if (mesh.parent !== scene) scene.add(mesh);
+        }
+      }
+      surveiller(scene, materiaux, true);
+    }
+  }
+  setInterval(() => { try { miseAJour(); } catch (e) { console.warn('[Torche]', e); } }, 400);
+
+  (function image() {
+    requestAnimationFrame(image);
+    numeroImage++;
+    const t = (performance.now() / 1000) % 3000;
+    const feu = intensite(t);
+    uniforms.torcheTemps.value = t;
+    uniforms.torcheFeu.value = feu;
+    uniforms.torcheForce.value = allume ? FORCE * feu : 0;
+  })();
+
+  window.addEventListener('keydown', (e) => {
+    const cible = e.target;
+    if (e.code !== TOUCHE || e.repeat || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (cible && (cible.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(cible.tagName))) return;   // chat
+    allume = !allume;
+    miseAJour();
+  }, true);
+})();
